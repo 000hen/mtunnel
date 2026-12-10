@@ -20,7 +20,7 @@ import (
 
 const (
 	wgMTU                 = 1420
-	wgKeepalive           = 25 // seconds, initiator only: see wgConfig.Initiate
+	wgKeepalive           = 25 // seconds, initiator only
 	handshakePollInterval = 25 * time.Millisecond
 	// Decrypted packets wait here for Recv; overflow drops, as a full NIC queue would.
 	wgQueue = 1024
@@ -49,44 +49,33 @@ func (*wireGuard) ID() ID { return WireGuard }
 func (w *wireGuard) Credential() []byte { return w.public[:] }
 
 func (w *wireGuard) Dial(ctx context.Context, substrate net.Conn, peerCredential []byte) (Pipe, error) {
-	dev, err := w.device(substrate, peerCredential, true)
-	if err != nil {
-		return nil, err
-	}
-	if err := dev.Up(); err != nil {
-		return failed(dev.Close, err)
-	}
-	if err := dev.WaitHandshake(ctx, w.cfg.handshakeTimeout()); err != nil {
-		return failed(dev.Close, err)
-	}
-	return dev, nil
+	return w.start(ctx, substrate, peerCredential, true)
 }
 
-func (w *wireGuard) Serve(_ context.Context, substrate net.Conn, peerCredential []byte) (Pipe, error) {
-	dev, err := w.device(substrate, peerCredential, false)
-	if err != nil {
-		return nil, err
-	}
-	if err := dev.Up(); err != nil {
-		return failed(dev.Close, err)
-	}
-	return dev, nil
+func (w *wireGuard) Serve(ctx context.Context, substrate net.Conn, peerCredential []byte) (Pipe, error) {
+	return w.start(ctx, substrate, peerCredential, false)
 }
 
-func (w *wireGuard) device(substrate net.Conn, peerCredential []byte, initiate bool) (*wgDevice, error) {
-	cfg := wgConfig{PrivateKey: w.private, Initiate: initiate, Diagnostic: w.cfg.Diagnostic}
-	if len(peerCredential) != len(cfg.PeerPublicKey) {
+// Only the client initiates: two simultaneous initiators stall until the 5s retransmit.
+func (w *wireGuard) start(ctx context.Context, substrate net.Conn, peerCredential []byte, initiate bool) (Pipe, error) {
+	if len(peerCredential) != len(w.public) {
 		return nil, errNoPeerKey
 	}
-	copy(cfg.PeerPublicKey[:], peerCredential)
-	return newWGDevice(substrate, cfg)
-}
-
-type wgConfig struct {
-	PrivateKey, PeerPublicKey [32]byte
-	// Initiate is client-only: two simultaneous initiators stall until the 5s retransmit.
-	Initiate   bool
-	Diagnostic bool
+	t := newChanTUN()
+	bind := &wgBind{conn: substrate}
+	d := &wgDevice{dev: device.NewDevice(t, bind, newWGLogger(w.cfg.Diagnostic)), tun: t, bind: bind}
+	err := d.dev.IpcSet(ipcConfig(w.private[:], peerCredential, initiate))
+	if err == nil {
+		err = d.dev.Up()
+	}
+	if err == nil && initiate {
+		err = d.waitHandshake(ctx, w.cfg.handshakeTimeout())
+	}
+	if err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("wireguard: %w", err)
+	}
+	return d, nil
 }
 
 // wgDevice is the WireGuard pipe: its TUN is a channel pair, so Send hands the device plaintext
@@ -98,28 +87,7 @@ type wgDevice struct {
 	closeOnce sync.Once
 }
 
-func newWGDevice(substrate net.Conn, cfg wgConfig) (*wgDevice, error) {
-	if cfg.PeerPublicKey == ([32]byte{}) {
-		return nil, errNoPeerKey
-	}
-	t := newChanTUN()
-	bind := newBind(substrate)
-	dev := device.NewDevice(t, bind, newWGLogger(cfg.Diagnostic))
-	if err := dev.IpcSet(ipcConfig(cfg, bind)); err != nil {
-		dev.Close()
-		return nil, fmt.Errorf("configure WireGuard device: %w", err)
-	}
-	return &wgDevice{dev: dev, tun: t, bind: bind}, nil
-}
-
-func (d *wgDevice) Up() error {
-	if err := d.dev.Up(); err != nil {
-		return fmt.Errorf("bring WireGuard device up: %w", err)
-	}
-	return nil
-}
-
-func (d *wgDevice) WaitHandshake(ctx context.Context, timeout time.Duration) error {
+func (d *wgDevice) waitHandshake(ctx context.Context, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ticker := time.NewTicker(handshakePollInterval)
@@ -127,7 +95,7 @@ func (d *wgDevice) WaitHandshake(ctx context.Context, timeout time.Duration) err
 	for {
 		state, err := d.dev.IpcGet()
 		if err != nil {
-			return fmt.Errorf("read WireGuard device state: %w", err)
+			return fmt.Errorf("read device state: %w", err)
 		}
 		for line := range strings.SplitSeq(state, "\n") {
 			key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
@@ -138,7 +106,7 @@ func (d *wgDevice) WaitHandshake(ctx context.Context, timeout time.Duration) err
 		select {
 		case <-ticker.C:
 		case <-ctx.Done():
-			return fmt.Errorf("wait for WireGuard handshake: %w", ctx.Err())
+			return fmt.Errorf("wait for handshake: %w", ctx.Err())
 		}
 	}
 }
@@ -161,17 +129,13 @@ func (d *wgDevice) Recv() ([]byte, error) {
 	}
 }
 
-func (d *wgDevice) MTU() int { return wgMTU }
-
 // Down before Close: device.Close closes the TUN while peers may still send on it.
 func (d *wgDevice) Close() error {
 	d.closeOnce.Do(func() {
 		_ = d.dev.Down()
 		d.dev.Close()
+		_ = d.bind.conn.Close()
 	})
-	if d.bind.Abandoned() {
-		return fmt.Errorf("%w: wireguard", ErrSubstrateAbandoned)
-	}
 	return nil
 }
 
@@ -232,13 +196,13 @@ func (t *chanTUN) BatchSize() int           { return 1 }
 
 // ipcConfig omits set=1, which IpcSet rejects. The keepalive is what makes Up speak. The single
 // peer is allowed every IPv4 address: addressing belongs to the session netstack, not the pipe.
-func ipcConfig(cfg wgConfig, b *wgBind) string {
+func ipcConfig(private, peer []byte, initiate bool) string {
 	var s strings.Builder
-	fmt.Fprintf(&s, "private_key=%s\n", hex.EncodeToString(cfg.PrivateKey[:]))
-	fmt.Fprintf(&s, "public_key=%s\n", hex.EncodeToString(cfg.PeerPublicKey[:]))
+	fmt.Fprintf(&s, "private_key=%s\n", hex.EncodeToString(private))
+	fmt.Fprintf(&s, "public_key=%s\n", hex.EncodeToString(peer))
 	s.WriteString("allowed_ip=0.0.0.0/0\n")
-	fmt.Fprintf(&s, "endpoint=%s\n", b.Endpoint().DstToString())
-	if cfg.Initiate {
+	fmt.Fprintf(&s, "endpoint=%s\n", wgEndpoint{}.DstToString())
+	if initiate {
 		fmt.Fprintf(&s, "persistent_keepalive_interval=%d\n", wgKeepalive)
 	}
 	return s.String()

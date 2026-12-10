@@ -3,7 +3,6 @@ package tunnel
 import (
 	"context"
 	"encoding/hex"
-	"errors"
 	"io"
 	"net"
 	"sync"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
 	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 )
 
@@ -28,27 +28,27 @@ type testStream struct{ net.Conn }
 func (s testStream) Reset() error { return s.Close() }
 
 // streamPair returns a link-side stream and the raw conn its peer holds.
-func streamPair(t *testing.T) (ctrlStream, net.Conn) {
+func streamPair(t *testing.T) (stream, net.Conn) {
 	t.Helper()
 	local, remote := connPair(t)
 	return testStream{local}, remote
 }
 
-func runLink(l *link, gone <-chan struct{}, reopen func(context.Context) (ctrlStream, error)) <-chan string {
-	done := make(chan string, 1)
-	go func() { done <- l.run(context.Background(), gone, reopen) }()
+func runLink(l *link) <-chan bool {
+	done := make(chan bool, 1)
+	go func() { done <- l.run() }()
 	return done
 }
 
-func waitReason(t *testing.T, done <-chan string, want string) {
+func waitRun(t *testing.T, done <-chan bool, wantBye bool) {
 	t.Helper()
 	select {
 	case got := <-done:
-		if got != want {
-			t.Fatalf("link ended with %q, want %q", got, want)
+		if got != wantBye {
+			t.Fatalf("link run = %v, want %v (Bye received)", got, wantBye)
 		}
 	case <-time.After(linkTestTimeout):
-		t.Fatalf("link never ended, want %q", want)
+		t.Fatal("link never ended")
 	}
 }
 
@@ -70,65 +70,66 @@ func writeBye(t *testing.T, c net.Conn) {
 	}
 }
 
-func TestLinkSurvivesStreamDropWhilePeerConnected(t *testing.T) {
+func TestLinkSurvivesStreamDrop(t *testing.T) {
 	t.Parallel()
 	local, remote := streamPair(t)
 	l := newLink(local)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	reopened := make(chan net.Conn, 4)
-	done := runLink(l, make(chan struct{}), func(context.Context) (ctrlStream, error) {
+	go keepOpen(ctx, l.slot, true, func(context.Context) (stream, error) {
 		s, peerEnd := streamPair(t)
 		reopened <- peerEnd
 		return s, nil
 	})
+	done := runLink(l)
 	_ = remote.Close()
 
 	var peerEnd net.Conn
 	select {
 	case peerEnd = <-reopened:
 	case r := <-done:
-		t.Fatalf("link ended with %q when its stream dropped while the peer stayed connected", r)
+		t.Fatalf("link ended (bye=%v) when its stream dropped", r)
 	case <-time.After(linkTestTimeout):
 		t.Fatal("link never reopened its dropped stream")
 	}
 	// A Bye arriving on the replacement proves the link moved onto it.
 	writeBye(t, peerEnd)
-	waitReason(t, done, linkBye)
+	waitRun(t, done, true)
 }
 
-func TestLinkEndsWhenPeerGone(t *testing.T) {
+func TestLinkCloseEndsRun(t *testing.T) {
 	t.Parallel()
 	local, remote := streamPair(t)
 	l := newLink(local)
+	done := runLink(l)
 
-	gone := make(chan struct{})
-	done := runLink(l, gone, func(context.Context) (ctrlStream, error) {
-		return nil, errors.New("no connection left")
-	})
-	_ = remote.Close()
-	close(gone)
-	waitReason(t, done, linkGone)
+	l.close()
+	waitRun(t, done, false)
+	if got := readAll(t, remote); got != "" {
+		t.Fatalf("peer received %s on a reset, want nothing", got)
+	}
 }
 
-func TestLinkCloseSendsBye(t *testing.T) {
+func TestLinkByeSendsBye(t *testing.T) {
 	t.Parallel()
 	local, remote := streamPair(t)
 	l := newLink(local)
-	done := runLink(l, nil, nil)
+	done := runLink(l)
 
 	l.bye()
 	if got := readAll(t, remote); got != byeFrame {
 		t.Fatalf("peer received %s, want exactly the Bye frame %s", got, byeFrame)
 	}
-	waitReason(t, done, linkClosed)
+	waitRun(t, done, false)
 	l.bye()
 }
 
 func TestLinkIgnoresUnknownKind(t *testing.T) {
 	t.Parallel()
 	local, remote := streamPair(t)
-	l := newLink(local)
-	done := runLink(l, nil, nil)
+	done := runLink(newLink(local))
 
 	if err := writeFrame(remote, control{kind: 7}); err != nil {
 		t.Fatalf("write unknown kind: %v", err)
@@ -139,7 +140,7 @@ func TestLinkIgnoresUnknownKind(t *testing.T) {
 		t.Fatalf("write unknown kind with body: %v", err)
 	}
 	writeBye(t, remote)
-	waitReason(t, done, linkBye)
+	waitRun(t, done, true)
 }
 
 func TestHostAnswersUnknownPeerWithBye(t *testing.T) {
@@ -161,19 +162,26 @@ func TestHostDoesNotByeAPeerStillNegotiating(t *testing.T) {
 	id := testPeer(t)
 	local, remote := streamPair(t)
 
-	if !sm.beginNegotiation(id) {
-		t.Fatal("beginNegotiation refused")
-	}
-	defer sm.endNegotiation()
+	sess := begin(t, sm, id)
+	defer sm.end(id, sess)
 	sm.adoptControl(id, local)
 	if got := readAll(t, remote); got == byeFrame {
 		t.Fatal("peer still negotiating received Bye, want a reset it can retry after")
 	}
 }
 
-// TestControlLinkSurvivesConnectionMigration runs the production handlers and reopen
-// over mocknet: closing the connection carrying the link while another remains is
-// what a relay-to-direct migration looks like, and the session must survive it.
+// clientLink runs the client's side of the control link as RunClient does.
+func clientLink(ctx context.Context, h host.Host, target peer.ID, s stream) (*link, <-chan bool) {
+	l := newLink(s)
+	go keepOpen(ctx, l.slot, true, func(ctx context.Context) (stream, error) {
+		return p2p.OpenControlStream(ctx, h, target, p2p.ControlProtocolID)
+	})
+	return l, runLink(l)
+}
+
+// TestControlLinkSurvivesConnectionMigration runs the production handlers and reopen over mocknet:
+// closing the connection carrying the link while another remains is what a relay-to-direct
+// migration looks like, and the session must survive it.
 func TestControlLinkSurvivesConnectionMigration(t *testing.T) {
 	t.Parallel()
 	if testing.Short() {
@@ -205,16 +213,15 @@ func TestControlLinkSurvivesConnectionMigration(t *testing.T) {
 		t.Fatalf("negotiate = %q, %v; want the floor", p.id, err)
 	}
 
-	l := newLink(s)
+	l, done := clientLink(ctx, clientH, target, s)
+	defer l.close()
 	gone, stopGone := peerGone(clientH.Network(), target)
 	defer stopGone()
-	done := make(chan string, 1)
-	go func() { done <- l.run(ctx, gone, reopenControl(clientH, target, p2p.ControlProtocolID)) }()
 
-	hp := waitHostPeer(t, sessions, clientH)
-	hp.link.mu.Lock()
-	adopted := hp.link.changed
-	hp.link.mu.Unlock()
+	sess := waitSession(t, sessions, clientH)
+	sess.link.mu.Lock()
+	adopted := sess.link.changed
+	sess.link.mu.Unlock()
 
 	if err := s.Conn().Close(); err != nil {
 		t.Fatalf("close the link's connection: %v", err)
@@ -222,7 +229,7 @@ func TestControlLinkSurvivesConnectionMigration(t *testing.T) {
 	select {
 	case <-adopted:
 	case r := <-done:
-		t.Fatalf("client link ended with %q across a connection migration", r)
+		t.Fatalf("client link ended (bye=%v) across a connection migration", r)
 	case <-time.After(linkTestTimeout):
 		t.Fatal("host never adopted a reopened control stream")
 	}
@@ -233,10 +240,14 @@ func TestControlLinkSurvivesConnectionMigration(t *testing.T) {
 	if err := mn.DisconnectPeers(clientH.ID(), target); err != nil {
 		t.Fatalf("disconnect: %v", err)
 	}
-	waitReason(t, done, linkGone)
+	select {
+	case <-gone:
+	case <-time.After(linkTestTimeout):
+		t.Fatal("the client never saw the peer go")
+	}
 	hostDone := make(chan struct{})
 	go func() {
-		sessions.negotiators.Wait()
+		sessions.handlers.Wait()
 		close(hostDone)
 	}()
 	select {
@@ -246,9 +257,9 @@ func TestControlLinkSurvivesConnectionMigration(t *testing.T) {
 	}
 }
 
-// doublyConnectedPair returns two peers with two connections between them. Mocknet
-// reuses an existing connection for every later dial, so the only way to get a second
-// is a simultaneous dial from each side; a pair that lost the race is discarded.
+// doublyConnectedPair returns two peers with two connections between them. Mocknet reuses an
+// existing connection for every later dial, so the only way to get a second is a simultaneous dial
+// from each side; a pair that lost the race is discarded.
 func doublyConnectedPair(t *testing.T, mn mocknet.Mocknet) (host.Host, host.Host) {
 	t.Helper()
 	for range 50 {
@@ -277,22 +288,24 @@ func doublyConnectedPair(t *testing.T, mn mocknet.Mocknet) (host.Host, host.Host
 	return nil, nil
 }
 
-func waitHostPeer(t *testing.T, sm *SessionManager, client host.Host) *hostPeer {
+// waitSession returns the client's session once the host has attached it.
+func waitSession(t *testing.T, sm *SessionManager, client host.Host) *session {
 	t.Helper()
 	deadline := time.After(linkTestTimeout)
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		sm.mu.Lock()
-		hp := sm.peers[client.ID()]
+		sess := sm.sessions[client.ID()]
+		attached := sess != nil && sess.attached
 		sm.mu.Unlock()
-		if hp != nil {
-			return hp
+		if attached {
+			return sess
 		}
 		select {
 		case <-tick.C:
 		case <-deadline:
-			t.Fatal("host never registered the negotiated peer")
+			t.Fatal("host never attached the negotiated peer")
 		}
 	}
 }

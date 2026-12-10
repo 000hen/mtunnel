@@ -61,6 +61,7 @@ func EffectivePunchAttempts(local, peer uint8) uint8 {
 	return min(max(local, 1), max(peer, 1))
 }
 
+// RequiredCascade is the ladder both sides walk. It ends with the floor unless a tier is required.
 func RequiredCascade(local, peer Hello) ([]carrier.ID, error) {
 	if local.RequiredTier != "" && peer.RequiredTier != "" && local.RequiredTier != peer.RequiredTier {
 		return nil, fmt.Errorf("required tiers disagree: %q and %q", local.RequiredTier, peer.RequiredTier)
@@ -76,10 +77,6 @@ func RequiredCascade(local, peer Hello) ([]carrier.ID, error) {
 	return []carrier.ID{required}, nil
 }
 
-func TierRequired(local, peer Hello) bool {
-	return local.RequiredTier != "" || peer.RequiredTier != ""
-}
-
 func SharedCascade(local, peer []carrier.ID) []carrier.ID {
 	var shared []carrier.ID
 	for _, t := range cascadeOrder[:len(cascadeOrder)-1] {
@@ -90,86 +87,35 @@ func SharedCascade(local, peer []carrier.ID) []carrier.ID {
 	return append(shared, carrier.Libp2p)
 }
 
-// Swaps send before they receive, so the stream must buffer one frame (net.Pipe deadlocks).
-// After a context error the caller must reset the stream and never reuse the Exchange.
-type Exchange struct {
-	rw io.ReadWriter
-}
-
-func NewExchange(rw io.ReadWriter) *Exchange { return &Exchange{rw: rw} }
-
-func (x *Exchange) Negotiate(ctx context.Context, local Hello) (carrier.ID, Hello, error) {
-	peer, err := swap(ctx, x, local, "hello")
-	if err != nil {
-		return "", Hello{}, err
-	}
-	cascade, err := RequiredCascade(local, peer)
-	if err != nil {
-		return "", Hello{}, err
-	}
-	return cascade[0], peer, nil
-}
-
-func (x *Exchange) ExchangePunchOutcome(ctx context.Context, ok bool) (bool, error) {
-	peer, err := swap(ctx, x, PunchOutcome{OK: ok}, "punch outcome")
-	return ok && peer.OK, err
-}
-
-func (x *Exchange) SendAttempt(ctx context.Context, a Attempt) error {
-	_, err := async(ctx, func() (struct{}, error) { return struct{}{}, x.send(a, "attempt") })
-	return err
-}
-
-func (x *Exchange) ReceiveAttempt(ctx context.Context) (Attempt, error) {
-	return async(ctx, func() (Attempt, error) { return receive[Attempt](x, "attempt") })
-}
-
-func swap[T message, P decodable[T]](ctx context.Context, x *Exchange, local T, what string) (T, error) {
-	return async(ctx, func() (T, error) {
-		if err := x.send(local, what); err != nil {
-			var zero T
-			return zero, err
+// swap sends before it receives, so the stream must buffer one frame (net.Pipe deadlocks). After a
+// context error the caller must reset the stream and never use it for negotiation again.
+func swap(ctx context.Context, rw io.ReadWriter, local message, peer decoder) error {
+	return async(ctx, func() error {
+		if err := writeFrame(rw, local); err != nil {
+			return err
 		}
-		return receive[T, P](x, what)
+		return readFrame(rw, peer)
 	})
 }
 
+func send(ctx context.Context, w io.Writer, m message) error {
+	return async(ctx, func() error { return writeFrame(w, m) })
+}
+
+func receive(ctx context.Context, r io.Reader, m decoder) error {
+	return async(ctx, func() error { return readFrame(r, m) })
+}
+
 // async lets ctx abandon op; the caller's stream reset is what unblocks op.
-func async[T any](ctx context.Context, op func() (T, error)) (T, error) {
-	type result struct {
-		v   T
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
-		v, err := op()
-		done <- result{v, err}
-	}()
-	var zero T
+func async(ctx context.Context, op func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- op() }()
 	select {
 	case <-ctx.Done():
-		return zero, ctx.Err()
-	case r := <-done:
-		if r.err != nil {
-			return zero, r.err
-		}
-		return r.v, nil
+		return ctx.Err()
+	case err := <-done:
+		return err
 	}
-}
-
-func (x *Exchange) send(m message, what string) error {
-	if err := writeFrame(x.rw, m); err != nil {
-		return fmt.Errorf("send %s: %w", what, err)
-	}
-	return nil
-}
-
-func receive[T any, P decodable[T]](x *Exchange, what string) (T, error) {
-	var m T
-	if err := readFrame(x.rw, P(&m)); err != nil {
-		return m, fmt.Errorf("receive %s: %w", what, err)
-	}
-	return m, nil
 }
 
 func writeFrame(w io.Writer, m message) error {
@@ -200,108 +146,74 @@ func readFrame(r io.Reader, m decoder) error {
 	return decodePayload(payload, m)
 }
 
-type message interface{ encode(*writer) }
+// Each message's code method both encodes and decodes it; encode is its by-value entry point.
+type message interface{ encode(*codec) }
 
-type decoder interface{ decode(*reader) }
+type decoder interface{ code(*codec) }
 
-type decodable[T any] interface {
-	*T
-	decoder
-}
+func (h Hello) encode(c *codec)        { h.code(c) }
+func (p PunchInfo) encode(c *codec)    { p.code(c) }
+func (o PunchOutcome) encode(c *codec) { o.code(c) }
+func (a Attempt) encode(c *codec)      { a.code(c) }
+func (k control) encode(c *codec)      { k.code(c) }
 
 func encodePayload(m message) ([]byte, error) {
-	w := writer{b: []byte{wireVersion}}
-	m.encode(&w)
-	return w.b, w.err
+	c := codec{b: []byte{wireVersion}}
+	m.encode(&c)
+	return c.b, c.err
 }
 
 func decodePayload(p []byte, m decoder) error {
-	r := reader{p: p}
-	if v := r.byte(); r.err == nil && v != wireVersion {
-		r.fail("unsupported codec version: %d", v)
+	c := codec{b: p, reading: true}
+	var version byte
+	if c.byte(&version); c.err == nil && version != wireVersion {
+		c.fail("unsupported codec version: %d", version)
 	}
-	if r.err == nil {
-		m.decode(&r)
+	m.code(&c)
+	if c.err == nil && len(c.b) != 0 {
+		c.fail("trailing payload bytes")
 	}
-	if r.err == nil && len(r.p) != 0 {
-		r.fail("trailing payload bytes")
-	}
-	return r.err
+	return c.err
 }
 
-func (h Hello) encode(w *writer) {
-	if len(h.SupportedTiers) > len(cascadeOrder) {
-		w.fail("too many supported tiers: %d", len(h.SupportedTiers))
-		return
+func (h *Hello) code(c *codec) {
+	n := c.count(len(h.SupportedTiers), len(cascadeOrder), "supported tiers")
+	if c.reading {
+		h.SupportedTiers = make([]carrier.ID, n)
 	}
-	w.byte(byte(len(h.SupportedTiers)))
-	for _, t := range h.SupportedTiers {
-		w.string(string(t), maxTierLen)
-		w.string(string(h.Credentials[t]), maxCredentialLen)
-	}
-	w.string(string(h.RequiredTier), maxTierLen)
-	w.byte(h.PunchAttempts)
-}
-
-func (h *Hello) decode(r *reader) {
-	n := r.byte()
-	if int(n) > len(cascadeOrder) {
-		r.fail("too many supported tiers: %d", n)
-		return
-	}
-	h.SupportedTiers = make([]carrier.ID, n)
-	for i := range h.SupportedTiers {
-		t := carrier.ID(r.string(maxTierLen))
-		h.SupportedTiers[i] = t
-		if credential := r.string(maxCredentialLen); credential != "" {
+	for i := range h.SupportedTiers[:n] {
+		t := &h.SupportedTiers[i]
+		c.tier(t)
+		credential := string(h.Credentials[*t])
+		c.string(&credential, maxCredentialLen)
+		if c.reading && credential != "" {
 			if h.Credentials == nil {
 				h.Credentials = map[carrier.ID][]byte{}
 			}
-			h.Credentials[t] = []byte(credential)
+			h.Credentials[*t] = []byte(credential)
 		}
 	}
-	h.RequiredTier = carrier.ID(r.string(maxTierLen))
-	h.PunchAttempts = r.byte()
+	c.tier(&h.RequiredTier)
+	c.byte(&h.PunchAttempts)
 }
 
-func (p PunchInfo) encode(w *writer) {
-	if len(p.ICECandidates) > maxCandidates {
-		w.fail("too many ICE candidates: %d", len(p.ICECandidates))
-		return
+func (p *PunchInfo) code(c *codec) {
+	c.string(&p.ICEUfrag, maxICEFieldLen)
+	c.string(&p.ICEPwd, maxICEFieldLen)
+	n := c.count(len(p.ICECandidates), maxCandidates, "ICE candidates")
+	if c.reading {
+		p.ICECandidates = make([]string, n)
 	}
-	w.string(p.ICEUfrag, maxICEFieldLen)
-	w.string(p.ICEPwd, maxICEFieldLen)
-	w.byte(byte(len(p.ICECandidates)))
-	for _, c := range p.ICECandidates {
-		w.string(c, maxCandidateLen)
-	}
-}
-
-func (p *PunchInfo) decode(r *reader) {
-	p.ICEUfrag = r.string(maxICEFieldLen)
-	p.ICEPwd = r.string(maxICEFieldLen)
-	n := r.byte()
-	if n > maxCandidates {
-		r.fail("too many ICE candidates: %d", n)
-		return
-	}
-	p.ICECandidates = make([]string, n)
-	for i := range p.ICECandidates {
-		p.ICECandidates[i] = r.string(maxCandidateLen)
+	for i := range p.ICECandidates[:n] {
+		c.string(&p.ICECandidates[i], maxCandidateLen)
 	}
 }
 
-func (o PunchOutcome) encode(w *writer)  { w.bool(o.OK) }
-func (o *PunchOutcome) decode(r *reader) { o.OK = r.bool() }
+func (o *PunchOutcome) code(c *codec) { c.bool(&o.OK) }
 
-func (a Attempt) encode(w *writer) {
-	w.string(string(a.Tier), maxTierLen)
-	w.bool(a.Commit)
-}
-
-func (a *Attempt) decode(r *reader) {
-	a.Tier = carrier.ID(r.string(maxTierLen))
-	a.Commit = r.bool()
+func (a *Attempt) code(c *codec) {
+	c.tier(&a.Tier)
+	c.bool(&a.Commit)
 }
 
 // control frames are sent only after negotiation has finished: Bye's frame is byte-identical to
@@ -312,87 +224,95 @@ type control struct {
 
 const controlBye = 1
 
-func (c control) encode(w *writer) { w.byte(c.kind) }
-
-// decode skips whatever follows the kind, so a future kind may carry a body.
-func (c *control) decode(r *reader) {
-	c.kind = r.byte()
-	r.bytes(len(r.p))
-}
-
-// writer and reader keep the first error, so message codecs read straight through.
-type writer struct {
-	b   []byte
-	err error
-}
-
-func (w *writer) fail(format string, args ...any) { w.err = cmp.Or(w.err, invalid(format, args...)) }
-func (w *writer) byte(v byte)                     { w.b = append(w.b, v) }
-
-func (w *writer) bool(v bool) {
-	if v {
-		w.byte(1)
-	} else {
-		w.byte(0)
+// Decoding skips whatever follows the kind, so a future kind may carry a body.
+func (k *control) code(c *codec) {
+	c.byte(&k.kind)
+	if c.reading {
+		c.take(len(c.b))
 	}
 }
 
-func (w *writer) string(s string, limit int) {
-	if len(s) > limit {
-		w.fail("string length %d exceeds %d", len(s), limit)
-		return
+// codec reads or writes b field by field and keeps the first error, so a message's code method
+// runs straight through either way.
+type codec struct {
+	b       []byte
+	reading bool
+	err     error
+}
+
+func (c *codec) fail(format string, args ...any) {
+	if c.err == nil {
+		c.err = fmt.Errorf("%w: "+format, append([]any{errInvalidMessage}, args...)...)
 	}
-	w.b = append(binary.BigEndian.AppendUint16(w.b, uint16(len(s))), s...)
 }
 
-type reader struct {
-	p   []byte
-	err error
-}
-
-func (r *reader) fail(format string, args ...any) { r.err = cmp.Or(r.err, invalid(format, args...)) }
-
-func (r *reader) bytes(n int) []byte {
-	if r.err != nil {
+func (c *codec) take(n int) []byte {
+	if c.err == nil && n > len(c.b) {
+		c.fail("truncated payload")
+	}
+	if c.err != nil {
 		return nil
 	}
-	if n > len(r.p) {
-		r.fail("truncated payload")
-		return nil
-	}
-	b := r.p[:n]
-	r.p = r.p[n:]
+	b := c.b[:n]
+	c.b = c.b[n:]
 	return b
 }
 
-func (r *reader) byte() byte {
-	if b := r.bytes(1); len(b) == 1 {
-		return b[0]
+func (c *codec) byte(v *byte) {
+	if !c.reading {
+		c.b = append(c.b, *v)
+	} else if b := c.take(1); b != nil {
+		*v = b[0]
 	}
-	return 0
 }
 
-func (r *reader) bool() bool {
-	v := r.byte()
-	if v > 1 {
-		r.fail("invalid boolean %d", v)
+func (c *codec) bool(v *bool) {
+	var b byte
+	if *v {
+		b = 1
 	}
-	return v == 1
+	if c.byte(&b); b > 1 {
+		c.fail("invalid boolean %d", b)
+	}
+	if c.reading {
+		*v = b == 1
+	}
 }
 
-func (r *reader) string(limit int) string {
-	b := r.bytes(2)
+// count codes a list length, refused above limit before anything is allocated for it.
+func (c *codec) count(n, limit int, what string) int {
+	b := byte(min(n, 255))
+	if c.byte(&b); int(b) > limit || n > limit {
+		c.fail("too many %s: %d", what, max(n, int(b)))
+	}
+	if c.err != nil {
+		return 0
+	}
+	return int(b)
+}
+
+func (c *codec) string(v *string, limit int) {
+	if !c.reading {
+		if len(*v) > limit {
+			c.fail("string length %d exceeds %d", len(*v), limit)
+		}
+		c.b = append(binary.BigEndian.AppendUint16(c.b, uint16(len(*v))), *v...)
+		return
+	}
+	b := c.take(2)
 	if b == nil {
-		return ""
+		return
 	}
-	n := int(binary.BigEndian.Uint16(b))
-	if n > limit {
-		r.fail("string length %d exceeds %d", n, limit)
-		return ""
+	if n := int(binary.BigEndian.Uint16(b)); n > limit {
+		c.fail("string length %d exceeds %d", n, limit)
+	} else {
+		*v = string(c.take(n))
 	}
-	return string(r.bytes(n))
 }
 
-func invalid(format string, args ...any) error {
-	return fmt.Errorf("%w: "+format, append([]any{errInvalidMessage}, args...)...)
+func (c *codec) tier(v *carrier.ID) {
+	s := string(*v)
+	if c.string(&s, maxTierLen); c.reading {
+		*v = carrier.ID(s)
+	}
 }

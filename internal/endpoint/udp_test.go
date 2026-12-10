@@ -2,136 +2,212 @@ package endpoint
 
 import (
 	"context"
-	"io"
 	"net"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// fakeConn is a virtual flow whose far end never answers.
-type fakeConn struct {
-	net.Conn
-	once   sync.Once
-	done   chan struct{}
-	closes atomic.Int32
-}
+const testTimeout = 5 * time.Second
 
-func newFakeConn() *fakeConn { return &fakeConn{done: make(chan struct{})} }
-
-func (c *fakeConn) Read([]byte) (int, error)    { <-c.done; return 0, io.EOF }
-func (c *fakeConn) Write(p []byte) (int, error) { return len(p), nil }
-func (c *fakeConn) Close() error                { c.closes.Add(1); c.once.Do(func() { close(c.done) }); return nil }
-
-func recordingDialer(conns chan<- *fakeConn) Dialer {
-	return func(context.Context) (net.Conn, error) {
-		c := newFakeConn()
-		conns <- c
-		return c, nil
-	}
-}
-
-func waitFlowConn(t *testing.T, conns <-chan *fakeConn) *fakeConn {
+func newFlowListener(t *testing.T) *flowListener {
 	t.Helper()
-	select {
-	case c := <-conns:
-		return c
-	case <-time.After(5 * time.Second):
-		t.Fatal("flow never dialed")
-		return nil
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
 	}
+	l := NewFlowListener(conn).(*flowListener)
+	t.Cleanup(func() { _ = l.Close() })
+	return l
 }
 
-// TestFlowRemoveChecksIdentity is the ABA hazard: a reaped flow's reverse pump
-// removes it late, after a new flow was registered under the same source address.
-// Keyed on the address alone, that stale remove would kill the live replacement.
+func registered(l *flowListener, addr net.Addr) *flow {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.flows[addr.String()]
+}
+
+// TestFlowRemoveChecksIdentity is the ABA hazard: a reaped flow's late Close runs after
+// a new flow registered under the same address, and must not evict it.
 func TestFlowRemoveChecksIdentity(t *testing.T) {
 	t.Parallel()
-
-	conns := make(chan *fakeConn, 2)
-	table := newFlowTable(context.Background(), recordingDialer(conns), nil)
-	t.Cleanup(table.closeAll)
+	l := newFlowListener(t)
 	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000}
 
-	stale := table.get(addr)
-	waitFlowConn(t, conns)
+	stale, _ := l.flow(addr)
 	stale.lastActivity.Store(0)
-	table.removeIdle()
-
-	live := table.get(addr)
-	liveConn := waitFlowConn(t, conns)
-	if live == stale {
+	l.closeIdle()
+	live, isNew := l.flow(addr)
+	if !isNew || live == stale {
 		t.Fatal("reaped flow was handed out again")
 	}
+	_ = stale.Close()
 
-	table.remove(stale)
-
-	table.mu.Lock()
-	registered := table.flows[addr.String()]
-	table.mu.Unlock()
-	if registered != live {
-		t.Fatal("stale remove evicted the live flow")
-	}
-	if liveConn.closes.Load() != 0 {
-		t.Fatal("stale remove closed the live flow's conn")
+	if registered(l, addr) != live {
+		t.Fatal("stale Close evicted the live flow")
 	}
 }
 
-// blockingDialer stands in for a virtual dial stalled by a pipe outage.
-func blockingDialer(release <-chan struct{}, conns chan<- *fakeConn) Dialer {
-	return func(ctx context.Context) (net.Conn, error) {
+// TestHandedOutFlowIsNotReaped: a datagram arriving for a flow the reaper is about to expire
+// must keep that flow alive, or the first request after an idle spell loses its response.
+func TestHandedOutFlowIsNotReaped(t *testing.T) {
+	t.Parallel()
+	l := newFlowListener(t)
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000}
+
+	f, _ := l.flow(addr)
+	f.lastActivity.Store(0)
+	if again, isNew := l.flow(addr); isNew || again != f {
+		t.Fatal("an existing flow was not handed out again")
+	}
+	l.closeIdle()
+
+	select {
+	case <-f.done:
+		t.Fatal("reaper closed a flow that was just handed a datagram")
+	default:
+	}
+	if registered(l, addr) != f {
+		t.Fatal("reaper removed a flow that was just handed a datagram")
+	}
+}
+
+// TestAcceptAfterCloseRefusesQueuedFlow: a flow still queued when the listener closes is
+// already shut, so handing it out would only start a forward that fails at once.
+func TestAcceptAfterCloseRefusesQueuedFlow(t *testing.T) {
+	t.Parallel()
+	l := newFlowListener(t)
+	f, _ := l.flow(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000})
+	l.accept <- f
+	_ = l.Close()
+
+	for range 20 {
+		if c, err := l.Accept(); err == nil {
+			t.Fatalf("Accept after Close returned flow %s", c.RemoteAddr())
+		}
+	}
+}
+
+func sendFrom(t *testing.T, to net.Addr, payload string) net.PacketConn {
+	t.Helper()
+	src, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = src.Close() })
+	if _, err := src.WriteTo([]byte(payload), to); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	return src
+}
+
+func listenUDPLocal(t *testing.T, ctx context.Context, dial Dialer) *Listener {
+	t.Helper()
+	ln, err := endpoints[UDP].Listen(ctx, 0, dial)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	served := make(chan struct{})
+	go func() { ln.Serve(); close(served) }()
+	t.Cleanup(func() {
+		_ = ln.Close()
 		select {
-		case <-release:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-served:
+		case <-time.After(testTimeout):
+			t.Error("Serve did not return after Close")
 		}
-		c := newFakeConn()
-		conns <- c
-		return c, nil
+	})
+	return ln
+}
+
+// TestUDPListenCarriesEachFlow: each local source address gets its own virtual conn, and
+// replies come back to the address that sent.
+func TestUDPListenCarriesEachFlow(t *testing.T) {
+	t.Parallel()
+	dial := func(context.Context) (net.Conn, error) {
+		virtual, far := net.Pipe()
+		go func() {
+			defer far.Close()
+			buf := make([]byte, maxDatagramSize)
+			for {
+				n, err := far.Read(buf)
+				if err != nil {
+					return
+				}
+				if _, err := far.Write(append([]byte("echo "), buf[:n]...)); err != nil {
+					return
+				}
+			}
+		}()
+		return virtual, nil
+	}
+	ln := listenUDPLocal(t, t.Context(), dial)
+
+	for _, name := range []string{"a", "b"} {
+		src := sendFrom(t, ln.Addr, name)
+		_ = src.SetReadDeadline(time.Now().Add(testTimeout))
+		buf := make([]byte, 64)
+		n, _, err := src.ReadFrom(buf)
+		if err != nil || string(buf[:n]) != "echo "+name {
+			t.Fatalf("flow %s got %q, %v", name, buf[:n], err)
+		}
 	}
 }
 
-// TestForwardDoesNotWaitForDial: the read loop is the only reader of the local socket,
-// so a dial stalled by a pipe outage must not stall it.
-func TestForwardDoesNotWaitForDial(t *testing.T) {
+// TestUDPListenDoesNotWaitForDial: the read loop is the only reader of the local socket,
+// so a dial stalled by a pipe outage must not stall another flow's.
+func TestUDPListenDoesNotWaitForDial(t *testing.T) {
 	t.Parallel()
-
-	release, conns := make(chan struct{}), make(chan *fakeConn, 2)
-	table := newFlowTable(context.Background(), blockingDialer(release, conns), nil)
-	t.Cleanup(table.closeAll)
-
-	forwarded := make(chan struct{})
-	go func() {
-		for port := range 2 {
-			table.forward(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000 + port}, []byte("hi"))
-		}
-		close(forwarded)
-	}()
-	select {
-	case <-forwarded:
-	case <-time.After(5 * time.Second):
-		t.Fatal("forward blocked on a pending dial")
+	dialing := make(chan struct{}, 2)
+	dial := func(ctx context.Context) (net.Conn, error) {
+		dialing <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ln := listenUDPLocal(t, ctx, dial)
 
-	close(release)
-	waitFlowConn(t, conns)
-	waitFlowConn(t, conns)
+	sendFrom(t, ln.Addr, "first")
+	sendFrom(t, ln.Addr, "second")
+	for range 2 {
+		select {
+		case <-dialing:
+		case <-time.After(testTimeout):
+			t.Fatal("a pending dial held up the next flow")
+		}
+	}
 }
 
-// TestCloseAllCancelsPendingDial: shutdown must not wait out a dial that may never finish.
-func TestCloseAllCancelsPendingDial(t *testing.T) {
+// TestUDPListenCancelsPendingDial: shutdown must not wait out a dial that may never finish;
+// the session's ctx is what releases it.
+func TestUDPListenCancelsPendingDial(t *testing.T) {
 	t.Parallel()
-
-	table := newFlowTable(context.Background(), blockingDialer(make(chan struct{}), make(chan *fakeConn, 1)), nil)
-	table.forward(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000}, []byte("hi"))
-
-	closed := make(chan struct{})
-	go func() { table.closeAll(); close(closed) }()
+	dialing := make(chan struct{}, 1)
+	dial := func(ctx context.Context) (net.Conn, error) {
+		dialing <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	ln, err := endpoints[UDP].Listen(ctx, 0, dial)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	served := make(chan struct{})
+	go func() { ln.Serve(); close(served) }()
+	sendFrom(t, ln.Addr, "hi")
 	select {
-	case <-closed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("closeAll waited for a pending dial")
+	case <-dialing:
+	case <-time.After(testTimeout):
+		t.Fatal("flow never dialed")
+	}
+
+	cancel()
+	_ = ln.Close()
+	select {
+	case <-served:
+	case <-time.After(testTimeout):
+		t.Fatal("Serve waited for a pending dial")
 	}
 }
 
@@ -149,10 +225,10 @@ func TestUDPServeReachesIPv4OnlyService(t *testing.T) {
 
 	tunnelSide, hostSide := net.Pipe()
 	t.Cleanup(func() { _ = tunnelSide.Close() })
-	go udpEndpoint{}.Serve(context.Background(), hostSide, port)
+	go endpoints[UDP].Serve(context.Background(), hostSide, port)
 	go func() { _, _ = tunnelSide.Write([]byte("ping")) }()
 
-	_ = service.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = service.SetReadDeadline(time.Now().Add(testTimeout))
 	buf := make([]byte, 64)
 	n, _, err := service.ReadFrom(buf)
 	if err != nil {

@@ -79,65 +79,23 @@ func (*quicCarrier) ID() ID { return QUIC }
 func (q *quicCarrier) Credential() []byte { return q.id.fingerprint[:] }
 
 func (q *quicCarrier) Dial(ctx context.Context, substrate net.Conn, peerCredential []byte) (Pipe, error) {
-	cfg, err := q.config(peerCredential)
-	if err != nil {
-		return nil, err
-	}
-	return quicDial(ctx, substrate, cfg)
+	return q.start(ctx, substrate, peerCredential, true)
 }
 
 func (q *quicCarrier) Serve(ctx context.Context, substrate net.Conn, peerCredential []byte) (Pipe, error) {
-	cfg, err := q.config(peerCredential)
-	if err != nil {
-		return nil, err
-	}
-	return quicAccept(ctx, substrate, cfg)
-}
-
-func (q *quicCarrier) config(peerCredential []byte) (quicConfig, error) {
-	cfg := quicConfig{Identity: q.id, HandshakeTimeout: q.cfg.HandshakeTimeout}
-	if len(peerCredential) != len(cfg.PeerFingerprint) {
-		return quicConfig{}, errNoPeerFingerprint
-	}
-	copy(cfg.PeerFingerprint[:], peerCredential)
-	return cfg, nil
+	return q.start(ctx, substrate, peerCredential, false)
 }
 
 var errNoPeerFingerprint = errors.New("quic: peer supplied no usable certificate fingerprint")
 
-type quicConfig struct {
-	Identity         quicIdentity
-	PeerFingerprint  [32]byte
-	HandshakeTimeout time.Duration
-}
-
-// quicPipe carries each packet in one DATAGRAM frame; the connection opens no streams.
-type quicPipe struct {
-	pc   *packetConn
-	tr   *quic.Transport
-	ln   *quic.Listener // accepting side only
-	conn *quic.Conn
-
-	closeOnce sync.Once
-	closeErr  error
-}
-
-func quicDial(ctx context.Context, substrate net.Conn, cfg quicConfig) (*quicPipe, error) {
-	return startQUIC(ctx, substrate, cfg, true)
-}
-
-func quicAccept(ctx context.Context, substrate net.Conn, cfg quicConfig) (*quicPipe, error) {
-	return startQUIC(ctx, substrate, cfg, false)
-}
-
-func startQUIC(ctx context.Context, substrate net.Conn, cfg quicConfig, dialing bool) (*quicPipe, error) {
-	if len(cfg.Identity.cert.Certificate) == 0 {
-		return nil, errors.New("quic: no local identity")
-	}
-	if cfg.PeerFingerprint == ([32]byte{}) {
+func (q *quicCarrier) start(ctx context.Context, substrate net.Conn, peerCredential []byte, dialing bool) (Pipe, error) {
+	var peer [32]byte
+	if len(peerCredential) != len(peer) {
 		return nil, errNoPeerFingerprint
 	}
-	timeout := Config{HandshakeTimeout: cfg.HandshakeTimeout}.handshakeTimeout()
+	copy(peer[:], peerCredential)
+
+	timeout := q.cfg.handshakeTimeout()
 	qcfg := &quic.Config{
 		EnableDatagrams:       true,
 		HandshakeIdleTimeout:  timeout,
@@ -149,55 +107,52 @@ func startQUIC(ctx context.Context, substrate net.Conn, cfg quicConfig, dialing 
 		// at quic-go's 1280-byte initial size, which is what bounds SessionMTU.
 		DisablePathMTUDiscovery: true,
 	}
-
-	pc := newPacketConn(substrate)
-	tr := &quic.Transport{Conn: pc}
+	p := &quicPipe{pc: newPacketConn(substrate)}
+	p.tr = &quic.Transport{Conn: p.pc}
 	hctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var (
-		ln   *quic.Listener
-		conn *quic.Conn
-		err  error
-	)
-	role := "accept"
+	var err error
 	if dialing {
-		role = "dial"
-		conn, err = tr.Dial(hctx, pc.remote, cfg.Identity.clientTLS(cfg.PeerFingerprint), qcfg)
-	} else if ln, err = tr.Listen(cfg.Identity.serverTLS(cfg.PeerFingerprint), qcfg); err == nil {
-		conn, err = ln.Accept(hctx)
+		p.conn, err = p.tr.Dial(hctx, p.pc.remote, q.id.clientTLS(peer), qcfg)
+	} else if p.ln, err = p.tr.Listen(q.id.serverTLS(peer), qcfg); err == nil {
+		p.conn, err = p.ln.Accept(hctx)
 	}
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("quic: %s: %w", role, err), releaseQUIC(ln, tr, pc))
+		_ = p.Close()
+		return nil, fmt.Errorf("quic: %w", err)
 	}
-	if state := conn.ConnectionState(); !state.SupportsDatagrams.Local || !state.SupportsDatagrams.Remote {
-		_ = conn.CloseWithError(closeCode, "datagrams unsupported")
-		return nil, errors.Join(errors.New("quic: peer did not enable QUIC datagram support"), releaseQUIC(ln, tr, pc))
-	}
-	return &quicPipe{pc: pc, tr: tr, ln: ln, conn: conn}, nil
+	return p, nil
 }
 
-// releaseQUIC closes the transport first: its Close needs working read deadlines.
-func releaseQUIC(ln *quic.Listener, tr *quic.Transport, pc *packetConn) error {
-	if ln != nil {
-		_ = ln.Close()
-	}
-	_ = tr.Close()
-	return pc.Close()
+// quicPipe carries each packet in one DATAGRAM frame; the connection opens no streams.
+type quicPipe struct {
+	pc   *packetConn
+	tr   *quic.Transport
+	ln   *quic.Listener // accepting side only
+	conn *quic.Conn
+
+	closeOnce sync.Once
 }
 
 func (q *quicPipe) Send(packet []byte) error { return q.conn.SendDatagram(packet) }
 
 func (q *quicPipe) Recv() ([]byte, error) { return q.conn.ReceiveDatagram(q.conn.Context()) }
 
-func (q *quicPipe) MTU() int { return SessionMTU }
-
+// The substrate closes before the transport: Transport.Close wakes its read loop with a read
+// deadline, which a substrate lease ignores, and then waits for that loop to exit.
 func (q *quicPipe) Close() error {
 	q.closeOnce.Do(func() {
-		_ = q.conn.CloseWithError(closeCode, "tunnel closed")
-		q.closeErr = releaseQUIC(q.ln, q.tr, q.pc)
+		if q.conn != nil {
+			_ = q.conn.CloseWithError(closeCode, "tunnel closed")
+		}
+		if q.ln != nil {
+			_ = q.ln.Close()
+		}
+		_ = q.pc.Close()
+		_ = q.tr.Close()
 	})
-	return q.closeErr
+	return nil
 }
 
 func (id quicIdentity) clientTLS(peer [32]byte) *tls.Config {

@@ -10,20 +10,19 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 
 	"golang.zx2c4.com/wireguard/tun"
 	"golang.zx2c4.com/wireguard/tun/netstack"
 
 	"mtunnel-libp2p/internal/carrier"
+	"mtunnel-libp2p/internal/endpoint"
 )
-
-// The host serves its one forwarded service on a fixed virtual address and port.
-const servicePort = 51820
 
 var (
 	hostAddr   = netip.MustParseAddr("10.64.0.1")
 	clientAddr = netip.MustParseAddr("10.64.0.2")
-	service    = netip.AddrPortFrom(hostAddr, servicePort)
+	service    = netip.AddrPortFrom(hostAddr, 51820)
 )
 
 type stack struct {
@@ -34,22 +33,19 @@ type stack struct {
 	pumps        sync.WaitGroup
 	inboundEnded chan struct{}
 	done         chan struct{}
-	// closing is closed before Close tears anything down, so the pump errors it causes go unreported.
-	closing   chan struct{}
-	doneOnce  sync.Once
+	doneOnce     sync.Once
+	// closing silences the pump errors Close itself causes.
+	closing   atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
 }
 
 func newStack(pipe carrier.Pipe, local netip.Addr) (*stack, error) {
-	if pipe.MTU() < carrier.SessionMTU {
-		return nil, fmt.Errorf("vnet: pipe MTU %d is below the session MTU %d", pipe.MTU(), carrier.SessionMTU)
-	}
 	dev, tnet, err := netstack.CreateNetTUN([]netip.Addr{local}, nil, carrier.SessionMTU)
 	if err != nil {
 		return nil, fmt.Errorf("vnet: create netstack: %w", err)
 	}
-	return &stack{dev: dev, tnet: tnet, pipe: pipe, inboundEnded: make(chan struct{}), done: make(chan struct{}), closing: make(chan struct{})}, nil
+	return &stack{dev: dev, tnet: tnet, pipe: pipe, inboundEnded: make(chan struct{}), done: make(chan struct{})}, nil
 }
 
 // start runs only once every listener exists: a packet the stack sees first would be answered with a reset.
@@ -64,12 +60,11 @@ func (s *stack) outbound() {
 	bufs, sizes := [][]byte{make([]byte, carrier.SessionMTU)}, []int{0}
 	pipeDead := false
 	for {
-		n, err := s.dev.Read(bufs, sizes, 0)
-		if err != nil {
+		if _, err := s.dev.Read(bufs, sizes, 0); err != nil {
 			s.stop(nil)
 			return
 		}
-		if n == 0 || pipeDead {
+		if pipeDead {
 			continue
 		}
 		if err := s.pipe.Send(bufs[0][:sizes[0]]); err != nil {
@@ -81,28 +76,23 @@ func (s *stack) outbound() {
 
 func (s *stack) inbound() {
 	defer close(s.inboundEnded)
+	bufs := make([][]byte, 1)
 	for {
 		packet, err := s.pipe.Recv()
 		if err != nil {
 			s.stop(err)
 			return
 		}
-		if len(packet) == 0 {
-			continue
-		}
+		bufs[0] = packet
 		// An unparseable packet is dropped, as a NIC would.
-		_, _ = s.dev.Write([][]byte{packet}, 0)
+		_, _ = s.dev.Write(bufs, 0)
 	}
 }
 
 func (s *stack) stop(cause error) {
 	s.doneOnce.Do(func() {
-		select {
-		case <-s.closing:
-		default:
-			if cause != nil {
-				log.Printf("Session data plane stopped: %v", cause)
-			}
+		if cause != nil && !s.closing.Load() {
+			log.Printf("Session data plane stopped: %v", cause)
 		}
 		close(s.done)
 	})
@@ -117,7 +107,7 @@ func (s *stack) Done() <-chan struct{} { return s.done }
 // the device's Close closes.
 func (s *stack) Close() error {
 	s.closeOnce.Do(func() {
-		close(s.closing)
+		s.closing.Store(true)
 		s.closeErr = s.pipe.Close()
 		<-s.inboundEnded
 		_ = s.dev.Close()
@@ -145,10 +135,10 @@ func NewHost(pipe carrier.Pipe, network string) (*Host, error) {
 	case "udp":
 		var conn net.PacketConn
 		if conn, err = s.tnet.ListenUDPAddrPort(service); err == nil {
-			ln = newUDPListener(conn)
+			ln = endpoint.NewFlowListener(conn)
 		}
 	default:
-		err = fmt.Errorf("unsupported network %q", network)
+		err = errors.ErrUnsupported
 	}
 	if err != nil {
 		_ = s.dev.Close()
@@ -189,6 +179,6 @@ func (c *Client) Dial(ctx context.Context, network string) (net.Conn, error) {
 	case "udp":
 		return c.tnet.DialUDPAddrPort(netip.AddrPortFrom(clientAddr, 0), service)
 	default:
-		return nil, errors.New("vnet: unsupported network " + network)
+		return nil, fmt.Errorf("vnet: dial %s: %w", network, errors.ErrUnsupported)
 	}
 }

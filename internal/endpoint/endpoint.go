@@ -3,9 +3,11 @@ package endpoint
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -63,24 +65,64 @@ const (
 	virtualDialTimeout = 30 * time.Second
 )
 
-func dialVirtual(ctx context.Context, dial Dialer) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, virtualDialTimeout)
-	defer cancel()
-	return dial(ctx)
+// copyFunc moves src to dst until src ends, and decides how that end reaches the other direction.
+type copyFunc func(dst, src net.Conn)
+
+func newListener(ctx context.Context, ln net.Listener, dial Dialer, transfer copyFunc) *Listener {
+	return &Listener{Addr: ln.Addr(), serve: func() { acceptLocalConns(ctx, ln, dial, transfer) }, close: ln.Close}
 }
 
-func dialLocal(ctx context.Context, network string, virtual net.Conn, port int, pipe func(virtual, local net.Conn)) {
-	defer virtual.Close()
+// acceptLocalConns gives each local conn its own virtual conn. Each dial runs in the conn's own
+// goroutine, so a dial waiting out a pipe outage never holds up the next conn.
+func acceptLocalConns(ctx context.Context, ln net.Listener, dial Dialer, transfer copyFunc) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for {
+		conn, err := ln.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil {
+			log.Printf("Failed to accept local connection: %v", err)
+			continue
+		}
+		wg.Go(func() {
+			defer conn.Close()
+			dialCtx, cancel := context.WithTimeout(ctx, virtualDialTimeout)
+			virtual, err := dial(dialCtx)
+			cancel()
+			if err != nil {
+				log.Printf("Failed to open tunnel connection for %s: %v", conn.RemoteAddr(), err)
+				return
+			}
+			defer virtual.Close()
+			pipe(ctx, virtual, conn, transfer)
+		})
+	}
+}
 
+func dialLocal(ctx context.Context, network string, virtual net.Conn, port int, transfer copyFunc) {
+	defer virtual.Close()
 	addr := fmt.Sprintf("localhost:%d", port)
-	dialer := net.Dialer{Timeout: localDialTimeout}
-	conn, err := dialer.DialContext(ctx, network, addr)
+	local, err := (&net.Dialer{Timeout: localDialTimeout}).DialContext(ctx, network, addr)
 	if err != nil {
 		log.Printf("Failed to connect to local service on %s: %v", addr, err)
 		return
 	}
-	defer conn.Close()
+	defer local.Close()
+	pipe(ctx, virtual, local, transfer)
+}
 
-	log.Printf("Connected to local service on %s for %s", addr, virtual.RemoteAddr())
-	pipe(virtual, conn)
+// pipe copies both directions until both end. Cancelling ctx closes both sides: after a TCP
+// half-close, the other direction blocks reading a local conn that only closing releases.
+func pipe(ctx context.Context, a, b net.Conn, transfer copyFunc) {
+	stop := context.AfterFunc(ctx, func() {
+		_ = a.Close()
+		_ = b.Close()
+	})
+	defer stop()
+	var wg sync.WaitGroup
+	wg.Go(func() { transfer(a, b) })
+	wg.Go(func() { transfer(b, a) })
+	wg.Wait()
 }

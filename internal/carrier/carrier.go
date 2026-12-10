@@ -3,7 +3,6 @@ package carrier
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -21,11 +20,6 @@ const (
 // DefaultHandshakeTimeout covers one of wireguard-go's 5s handshake retransmits.
 const DefaultHandshakeTimeout = 6 * time.Second
 
-const closeGrace = time.Second
-
-// ErrSubstrateAbandoned means a teardown closed the shared substrate, so no later carrier can run.
-var ErrSubstrateAbandoned = errors.New("carrier: substrate abandoned")
-
 // SessionMTU is the netstack MTU of every session, whatever pipe carries it: no larger than the
 // smallest pipe's MTU, so a pipe could be swapped under a live netstack without renegotiating.
 const SessionMTU = 1200
@@ -36,15 +30,13 @@ const SessionMTU = 1200
 type Pipe interface {
 	Send(packet []byte) error
 	Recv() ([]byte, error)
-	// MTU is the largest packet Send accepts.
-	MTU() int
 	Close() error
 }
 
-// All rungs share one substrate: Pipe.Close must leave it usable, zero read deadline restored.
-// Each carrier generates its own credential, nothing persisted; negotiation carries it to the
-// peer over the Noise-authenticated stream and hands the peer's back as peerCredential, which
-// may be empty or malformed and must be refused rather than used.
+// Dial and Serve take ownership of substrate: the pipe's Close closes it, and a failure leaves
+// no reader on it. Each carrier generates its own credential, nothing persisted; negotiation
+// carries it to the peer over the Noise-authenticated stream and hands the peer's back as
+// peerCredential, which may be empty or malformed and must be refused rather than used.
 type Carrier interface {
 	ID() ID
 	Credential() []byte
@@ -93,11 +85,4 @@ func All(cfg Config) ([]Carrier, error) {
 		carriers[i] = c
 	}
 	return carriers, nil
-}
-
-func failed(release func() error, cause error) (Pipe, error) {
-	if err := release(); errors.Is(err, ErrSubstrateAbandoned) {
-		return nil, errors.Join(cause, err)
-	}
-	return nil, cause
 }

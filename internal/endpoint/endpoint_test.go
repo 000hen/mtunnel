@@ -175,7 +175,7 @@ func TestPipeAbortsOnCancelAfterHalfClose(t *testing.T) {
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		pipe(ctx, virtual, local)
+		pipe(ctx, virtual, local, copyAndCloseWrite)
 		close(done)
 	}()
 

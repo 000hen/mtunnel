@@ -24,10 +24,11 @@ type floorStreamStub struct {
 	resets int
 }
 
-func (s *floorStreamStub) Read(p []byte) (int, error)  { return s.r.Read(p) }
-func (s *floorStreamStub) Write(p []byte) (int, error) { return s.w.Write(p) }
-func (s *floorStreamStub) Close() error                { return nil }
-func (s *floorStreamStub) Reset() error                { s.resets++; return nil }
+func (s *floorStreamStub) Read(p []byte) (int, error)       { return s.r.Read(p) }
+func (s *floorStreamStub) Write(p []byte) (int, error)      { return s.w.Write(p) }
+func (s *floorStreamStub) Close() error                     { return nil }
+func (s *floorStreamStub) Reset() error                     { s.resets++; return nil }
+func (s *floorStreamStub) SetWriteDeadline(time.Time) error { return nil }
 
 // TestFloorPipeDropsWithoutStream: across the gap between a lost stream and its replacement
 // the pipe drops packets rather than failing, so the netstack above retransmits through it.
@@ -131,11 +132,8 @@ func TestFloorSurvivesDataStreamLoss(t *testing.T) {
 				t.Fatalf("open data plane: %v", err)
 			}
 			t.Cleanup(func() { _ = stack.Close() })
-			control := newLink(s)
-			gone, stopGone := peerGone(clientH.Network(), target)
-			defer stopGone()
-			ended := make(chan string, 1)
-			go func() { ended <- control.run(ctx, gone, reopenControl(clientH, target, p2p.ControlProtocolID)) }()
+			control, ended := clientLink(ctx, clientH, target, s)
+			defer control.close()
 
 			forwarder, err := ep.Listen(ctx, 0, func(ctx context.Context) (net.Conn, error) { return stack.Dial(ctx, "tcp") })
 			if err != nil {
@@ -162,20 +160,20 @@ func TestFloorSurvivesDataStreamLoss(t *testing.T) {
 			}
 			echo("before")
 
-			hp := waitHostPeer(t, sessions, clientH)
-			first := currentFloorStream(t, hp.floor)
-			tc.lose(t, first.s.(network.Stream))
+			sess := waitSession(t, sessions, clientH)
+			first := currentFloorStream(t, sess.floor)
+			tc.lose(t, first.stream.(network.Stream))
 
 			echo("after")
-			if currentFloorStream(t, hp.floor) == first {
+			if currentFloorStream(t, sess.floor) == first {
 				t.Error("the host still holds the lost stream")
 			}
-			if got := waitHostPeer(t, sessions, clientH); got != hp {
+			if got := waitSession(t, sessions, clientH); got != sess {
 				t.Error("the loss replaced the host session")
 			}
 			select {
 			case r := <-ended:
-				t.Fatalf("client control link ended with %q across the loss", r)
+				t.Fatalf("client control link ended (bye=%v) across the loss", r)
 			default:
 			}
 		})
@@ -184,9 +182,9 @@ func TestFloorSurvivesDataStreamLoss(t *testing.T) {
 
 func currentFloorStream(t *testing.T, p *floorPipe) *floorStream {
 	t.Helper()
-	cur, err := p.current()
-	if err != nil {
-		t.Fatalf("floor pipe: %v", err)
+	cur, ok := p.streams.wait()
+	if !ok {
+		t.Fatal("floor pipe closed")
 	}
 	return cur
 }
@@ -214,27 +212,101 @@ func echoService(t *testing.T) int {
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
-// TestFloorReopenIsPaced: a host that accepts the data stream and drops it at once (shutting
-// down, or no session to adopt it) must not spin the client.
-func TestFloorReopenIsPaced(t *testing.T) {
+// TestReopenIsPaced: a host that accepts a stream and drops it at once (shutting down, or no
+// session to adopt it) must not spin the client. The floor opens its first stream at once; the
+// control link never reopens straight after a loss, which a relay-to-direct migration relies on.
+func TestReopenIsPaced(t *testing.T) {
 	t.Parallel()
 
-	var opens atomic.Int64
-	p := newClientFloorPipe(context.Background(), func(context.Context) (dataStream, error) {
-		opens.Add(1)
-		return &floorStreamStub{r: bytes.NewReader(nil)}, nil
-	})
-	go func() {
-		for {
-			if _, err := p.Recv(); err != nil {
-				return
+	t.Run("floor", func(t *testing.T) {
+		t.Parallel()
+		var opens atomic.Int64
+		p := newClientFloorPipe(context.Background(), func(context.Context) (stream, error) {
+			opens.Add(1)
+			return &floorStreamStub{r: bytes.NewReader(nil)}, nil
+		})
+		go func() {
+			for {
+				if _, err := p.Recv(); err != nil {
+					return
+				}
 			}
+		}()
+		time.Sleep(reopenInterval / 2)
+		if opens.Load() == 0 {
+			t.Error("the floor's first open waited")
 		}
-	}()
-	time.Sleep(2 * reopenInterval)
-	_ = p.Close()
+		time.Sleep(2*reopenInterval - reopenInterval/2)
+		_ = p.Close()
 
-	if n := opens.Load(); n > 3 {
-		t.Fatalf("opened %d data streams in %v, want one per reopenInterval", n, 2*reopenInterval)
-	}
+		if n := opens.Load(); n > 3 {
+			t.Fatalf("opened %d data streams in %v, want one per reopenInterval", n, 2*reopenInterval)
+		}
+	})
+
+	t.Run("floor after a quiet period", func(t *testing.T) {
+		t.Parallel()
+		pr, pw := io.Pipe()
+		opened := make(chan time.Time, 8)
+		p := newClientFloorPipe(context.Background(), func(context.Context) (stream, error) {
+			opened <- time.Now()
+			if len(opened) == 1 {
+				return &floorStreamStub{r: pr}, nil
+			}
+			return &floorStreamStub{r: bytes.NewReader(nil)}, nil
+		})
+		defer p.Close()
+		go func() {
+			for {
+				if _, err := p.Recv(); err != nil {
+					return
+				}
+			}
+		}()
+		<-opened
+		time.Sleep(reopenInterval * 3 / 2)
+		lost := time.Now()
+		_ = pw.Close()
+
+		select {
+		case at := <-opened:
+			if waited := at.Sub(lost); waited > reopenInterval/2 {
+				t.Fatalf("reopened %v after a loss long past the last open, want at once", waited)
+			}
+		case <-time.After(linkTestTimeout):
+			t.Fatal("the floor never reopened")
+		}
+	})
+
+	t.Run("link", func(t *testing.T) {
+		t.Parallel()
+		local, remote := streamPair(t)
+		l := newLink(local)
+		defer l.close()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		opened := make(chan time.Time, 8)
+		go keepOpen(ctx, l.slot, true, func(context.Context) (stream, error) {
+			opened <- time.Now()
+			return nopStream{}, nil
+		})
+		go l.run()
+		lost := time.Now()
+		_ = remote.Close()
+
+		select {
+		case at := <-opened:
+			if waited := at.Sub(lost); waited < reopenInterval*9/10 {
+				t.Fatalf("reopened %v after the loss, want at least %v", waited, reopenInterval)
+			}
+		case <-time.After(linkTestTimeout):
+			t.Fatal("the link never reopened")
+		}
+		// nopStream reads EOF at once, so every reopen is lost again straight away.
+		time.Sleep(2 * reopenInterval)
+		if n := len(opened); n > 3 {
+			t.Fatalf("reopened %d more times in %v, want one per reopenInterval", n, 2*reopenInterval)
+		}
+	})
 }

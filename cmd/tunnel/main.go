@@ -71,21 +71,22 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if *directTimeout <= 0 {
-		log.Fatal("Direct timeout must be positive")
-	}
-	if *punchTimeout <= 0 {
-		log.Fatal("Punch timeout must be positive")
-	}
-	if *punchGatherTimeout <= 0 {
-		log.Fatal("Punch gather timeout must be positive")
+	for _, c := range []struct {
+		name string
+		d    time.Duration
+	}{
+		{"Direct timeout", *directTimeout},
+		{"Punch timeout", *punchTimeout},
+		{"Punch gather timeout", *punchGatherTimeout},
+		{"Handshake timeout", *handshakeTimeout},
+	} {
+		if c.d <= 0 {
+			log.Fatalf("%s must be positive", c.name)
+		}
 	}
 	// The count travels as a uint8; truncating it would desync the lockstep retry.
 	if *punchAttempts < 1 || *punchAttempts > math.MaxUint8 {
 		log.Fatalf("Punch attempts must be between 1 and %d", math.MaxUint8)
-	}
-	if *handshakeTimeout <= 0 {
-		log.Fatal("Handshake timeout must be positive")
 	}
 	if *diagnostic {
 		// Debug level: the carriers' per-packet logs only belong in a diagnostic run.
@@ -98,14 +99,15 @@ func main() {
 		TunnelMode:        tunnelMode,
 		DirectDialTimeout: *directTimeout,
 		Diagnostic:        *diagnostic,
+		RelayAddrs:        splitList(*relaysFlag),
 	}
-	p2pConfig.RelayAddrs = splitList(*relaysFlag)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	hostMode := *token == ""
 	var h host.Host
-	if *token == "" {
+	if hostMode {
 		h, err = p2p.NewServerHost(p2pConfig)
 	} else {
 		h, err = p2p.NewClientHost(p2pConfig)
@@ -125,7 +127,7 @@ func main() {
 
 	if *diagnostic {
 		role := "client"
-		if *token == "" {
+		if hostMode {
 			role = "host"
 		}
 		slog.Info("test_configuration",
@@ -146,7 +148,7 @@ func main() {
 			"start_time", time.Now().UTC().Format(time.RFC3339Nano),
 		)
 	}
-	if *token == "" {
+	if hostMode {
 		err = tunnel.RunHost(ctx, h, emitter, ep, *port, opts)
 	} else {
 		err = tunnel.RunClient(ctx, h, emitter, *token, *port, opts)

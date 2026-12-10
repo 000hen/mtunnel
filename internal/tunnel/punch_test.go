@@ -7,7 +7,6 @@ import (
 	"io"
 	"maps"
 	"net"
-	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -72,111 +71,72 @@ func connPair(t *testing.T) (net.Conn, net.Conn) {
 	return dialed, got.conn
 }
 
-// TestExchangeHelloTimesOutOnSilentPeer: a peer that accepts the negotiate stream and
+// TestHelloSwapTimesOutOnSilentPeer: a peer that accepts the negotiate stream and
 // never replies must not hang the client or pin a host handler.
-func TestExchangeHelloTimesOutOnSilentPeer(t *testing.T) {
+func TestHelloSwapTimesOutOnSilentPeer(t *testing.T) {
 	t.Parallel()
 	conn, peer := connPair(t)
 
 	// Read and discard the local Hello so the write completes, then stay silent.
 	go func() { _, _ = io.Copy(io.Discard, peer) }()
 
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
 	start := time.Now()
-	_, _, err := exchangeHello(context.Background(), NewExchange(conn), testHello(t, p2p.TunnelAuto), 50*time.Millisecond)
+	err := swap(ctx, conn, testHello(t, p2p.TunnelAuto), &Hello{})
 	elapsed := time.Since(start)
 
 	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("exchangeHello error = %v, want context.DeadlineExceeded", err)
+		t.Fatalf("hello swap error = %v, want context.DeadlineExceeded", err)
 	}
 	// The deadline must be what returns, not some unrelated slow path.
 	if elapsed > 5*time.Second {
-		t.Fatalf("exchangeHello took %v to honour a 50ms deadline", elapsed)
+		t.Fatalf("hello swap took %v to honour a 50ms deadline", elapsed)
 	}
 }
 
-func TestPunchInfoConversionRoundTrip(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name string
-		in   nat.Credentials
-	}{
-		{
-			name: "complete credentials",
-			in: nat.Credentials{
-				Ufrag:      "ufrag",
-				Pwd:        "password",
-				Candidates: []string{"candidate:1 1 udp 2130706431 192.0.2.1 40000 typ host", "candidate:2 1 udp 1694498815 198.51.100.1 40001 typ srflx"},
-			},
-		},
-		// What a side whose own gathering failed sends, so the peer learns to give up
-		// rather than waiting out its timeout.
-		{name: "empty credentials", in: nat.Credentials{}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got := fromPunchInfo(toPunchInfo(tt.in))
-			if !reflect.DeepEqual(got, tt.in) {
-				t.Fatalf("round trip returned %+v, want %+v", got, tt.in)
-			}
-		})
-	}
-}
-
-// fakePunchAgent stands in for nat.Agent so punch phases can be driven without
-// sockets.
+// fakePunchAgent stands in for nat.Agent so punch phases can be driven without ICE.
 type fakePunchAgent struct {
 	local      nat.Credentials
-	addRemote  error
 	connectErr error
-	// conn is what Connect hands back when set: the cascade tests need both sides on
-	// one real socket pair.
-	conn net.Conn
 
-	mu       sync.Mutex
-	remote   nat.Credentials
-	attempts int
-	closed   int
+	mu     sync.Mutex
+	sub    *nat.Substrate // what Connect hands out; a dead one when unset
+	closed int
 }
 
 func (f *fakePunchAgent) Local() nat.Credentials { return f.local }
 
-func (f *fakePunchAgent) AddRemote(remote nat.Credentials) error {
-	if f.addRemote != nil {
-		return f.addRemote
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.remote = remote
-	return nil
-}
+func (f *fakePunchAgent) AddRemote(nat.Credentials) error { return nil }
 
-func (f *fakePunchAgent) Connect(context.Context, bool) (net.Conn, error) {
-	f.mu.Lock()
-	f.attempts++
-	f.mu.Unlock()
+func (f *fakePunchAgent) Connect(context.Context, bool) (*nat.Substrate, error) {
 	if f.connectErr != nil {
 		return nil, f.connectErr
 	}
-	if f.conn != nil {
-		return f.conn, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sub == nil {
+		conn, peer := net.Pipe()
+		_ = peer.Close()
+		f.sub = nat.NewSubstrate(conn)
 	}
-	conn, peer := net.Pipe()
-	_ = peer.Close()
-	return conn, nil
+	return f.sub, nil
 }
 
 func (f *fakePunchAgent) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closed++
+	if f.sub != nil {
+		return f.sub.Close()
+	}
 	return nil
 }
 
-func (f *fakePunchAgent) state() (remote nat.Credentials, attempts, closed int) {
+func (f *fakePunchAgent) closeCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.remote, f.attempts, f.closed
+	return f.closed
 }
 
 func gatheredCredentials(tag string) nat.Credentials {
@@ -238,18 +198,18 @@ func (s *scriptedAgents) made() []*fakePunchAgent {
 func runPunchPair(t *testing.T, attempts uint8, client, host *scriptedAgents) (clientErr, hostErr error) {
 	t.Helper()
 	clientConn, hostConn := connPair(t)
-	opts := Options{PunchTimeout: time.Second}
+	opts := Options{PunchTimeout: time.Second, PunchAttempts: attempts}
 
 	type outcome struct {
-		side   string
-		result punchResult
-		err    error
+		side  string
+		agent punchAgent
+		err   error
 	}
 	done := make(chan outcome, 2)
 	run := func(side string, conn net.Conn, controlling bool, agents *scriptedAgents) {
 		env := cascadeEnv{opts: opts, newAgent: agents.factory()}
-		result, err := env.punch(context.Background(), NewExchange(conn), controlling, "peer-"+side, attempts)
-		done <- outcome{side: side, result: result, err: err}
+		agent, _, err := env.punch(context.Background(), conn, controlling, "peer-"+side, attempts)
+		done <- outcome{side: side, agent: agent, err: err}
 	}
 	go run("client", clientConn, true, client)
 	go run("host", hostConn, false, host)
@@ -261,11 +221,11 @@ func runPunchPair(t *testing.T, attempts uint8, client, host *scriptedAgents) (c
 			seen = append(seen, got.side)
 			// Whatever the verdict, a punch that returns must not leave a substrate
 			// behind for a caller that was handed an error.
-			if got.err != nil && got.result.agent != nil {
+			if got.err != nil && got.agent != nil {
 				t.Errorf("%s returned an error and an agent; the agent should have been released", got.side)
 			}
-			if got.result.agent != nil {
-				t.Cleanup(func() { _ = got.result.agent.Close() })
+			if got.agent != nil {
+				t.Cleanup(func() { _ = got.agent.Close() })
 			}
 			if got.side == "client" {
 				clientErr = got.err
@@ -390,7 +350,7 @@ func TestPunchRetriesInLockstep(t *testing.T) {
 func assertSpentAgentsClosed(t *testing.T, side string, agents []*fakePunchAgent, succeeded bool) {
 	t.Helper()
 	for i, agent := range agents {
-		_, _, closed := agent.state()
+		closed := agent.closeCount()
 		last := i == len(agents)-1
 		if last && succeeded {
 			if closed != 0 {
@@ -404,10 +364,10 @@ func assertSpentAgentsClosed(t *testing.T, side string, agents []*fakePunchAgent
 	}
 }
 
-// TestExchangeHelloResolvesTier pins the property the whole cascade rests on: both
+// TestHelloResolvesTier pins the property the whole cascade rests on: both
 // sides see the same pair of Hellos and so reach the same tier with no extra round
 // trip. A disagreement here would strand one side waiting for a phase never sent.
-func TestExchangeHelloResolvesTier(t *testing.T) {
+func TestHelloResolvesTier(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name       string
@@ -440,8 +400,15 @@ func TestExchangeHelloResolvesTier(t *testing.T) {
 			run := func(conn net.Conn, local Hello) <-chan outcome {
 				out := make(chan outcome, 1)
 				go func() {
-					tier, peer, err := exchangeHello(context.Background(), NewExchange(conn), local, 5*time.Second)
-					out <- outcome{tier, peer, err}
+					var o outcome
+					if o.err = swap(t.Context(), conn, local, &o.peer); o.err == nil {
+						var cascade []carrier.ID
+						cascade, o.err = RequiredCascade(local, o.peer)
+						if o.err == nil {
+							o.tier = cascade[0]
+						}
+					}
+					out <- o
 				}()
 				return out
 			}
@@ -456,12 +423,12 @@ func TestExchangeHelloResolvesTier(t *testing.T) {
 
 			if tt.wantErr {
 				if client.err == nil || host.err == nil {
-					t.Fatalf("exchangeHello errors: client=%v host=%v, want both to fail", client.err, host.err)
+					t.Fatalf("hello errors: client=%v host=%v, want both to fail", client.err, host.err)
 				}
 				return
 			}
 			if client.err != nil || host.err != nil {
-				t.Fatalf("exchangeHello errors: client=%v host=%v", client.err, host.err)
+				t.Fatalf("hello errors: client=%v host=%v", client.err, host.err)
 			}
 			if client.tier != tt.want || host.tier != tt.want {
 				t.Fatalf("resolved tiers = client %q / host %q, want %q on both", client.tier, host.tier, tt.want)

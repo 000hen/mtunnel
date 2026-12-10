@@ -14,7 +14,7 @@ import (
 )
 
 // The token version (how the token is written) and the protocol generation (what streams speak)
-// move independently; ProtocolsFor is the only place they meet.
+// move independently; checkVersion is the only place they meet.
 type TokenVersion uint16
 
 const (
@@ -35,26 +35,16 @@ const (
 
 var ErrTokenVersionUnsupported = errors.New("unsupported token version")
 
-type Protocols struct {
-	Data      protocol.ID
-	Negotiate protocol.ID
-	Control   protocol.ID
-}
-
-func CurrentProtocols() Protocols {
-	return Protocols{Data: DataProtocolID, Negotiate: NegotiateProtocolID, Control: ControlProtocolID}
-}
-
-func ProtocolsFor(v TokenVersion) (Protocols, error) {
+func checkVersion(v TokenVersion) error {
 	switch v {
 	case TokenVersionCurrent:
-		return CurrentProtocols(), nil
+		return nil
 	case TokenVersionGeneration2:
-		return Protocols{}, fmt.Errorf("%w: token version %d was produced by a protocol generation 2 build; this build speaks generation %d and cannot reach it - upgrade the host", ErrTokenVersionUnsupported, v, ProtocolGeneration)
+		return fmt.Errorf("%w: token version %d was produced by a protocol generation 2 build; this build speaks generation %d and cannot reach it - upgrade the host", ErrTokenVersionUnsupported, v, ProtocolGeneration)
 	case TokenVersionLegacy:
-		return Protocols{}, fmt.Errorf("%w: the token carries no version, so it was produced by an original build speaking /mtunnel/1.0.0; this build speaks generation %d and cannot reach it - upgrade the host", ErrTokenVersionUnsupported, ProtocolGeneration)
+		return fmt.Errorf("%w: the token carries no version, so it was produced by an original build speaking /mtunnel/1.0.0; this build speaks generation %d and cannot reach it - upgrade the host", ErrTokenVersionUnsupported, ProtocolGeneration)
 	default:
-		return Protocols{}, fmt.Errorf("%w: token version %d is newer than this build's %d - upgrade the client", ErrTokenVersionUnsupported, v, TokenVersionCurrent)
+		return fmt.Errorf("%w: token version %d is newer than this build's %d - upgrade the client", ErrTokenVersionUnsupported, v, TokenVersionCurrent)
 	}
 }
 
@@ -79,17 +69,6 @@ func (t Token) Encode() (string, error) {
 
 // DecodeToken rejects an unreachable version here rather than several round trips later.
 func DecodeToken(encoded string) (Token, error) {
-	token, err := decodeToken(encoded)
-	if err != nil {
-		return Token{}, err
-	}
-	if _, err := ProtocolsFor(token.Version); err != nil {
-		return Token{}, err
-	}
-	return token, nil
-}
-
-func decodeToken(encoded string) (Token, error) {
 	data, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return Token{}, fmt.Errorf("decode token base64: %w", err)
@@ -97,6 +76,9 @@ func decodeToken(encoded string) (Token, error) {
 	var token Token
 	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&token); err != nil {
 		return Token{}, fmt.Errorf("decode token data: %w", err)
+	}
+	if err := checkVersion(token.Version); err != nil {
+		return Token{}, err
 	}
 	return token, nil
 }

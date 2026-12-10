@@ -1,7 +1,6 @@
 package tunnel
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -65,65 +64,37 @@ func (e *Emitter) Emit(out Output) {
 	}
 }
 
-// A nil sessions (client mode) ignores LIST and DISCONNECT.
-func handleControl(ctx context.Context, in io.Reader, e *Emitter, sessions *SessionManager, requestShutdown func(reason string)) {
+// handleControl serves stdin requests until the input ends or asks for shutdown. A nil sessions
+// (client mode) ignores LIST and DISCONNECT.
+func handleControl(in io.Reader, e *Emitter, sessions *SessionManager, shutdown func()) {
 	decoder := json.NewDecoder(in)
-	// Buffered so the reader goroutine can exit after this function returns.
-	inputs := make(chan Input, 1)
-	errs := make(chan error, 1)
-	go func() {
-		for {
-			var input Input
-			if err := decoder.Decode(&input); err != nil {
-				errs <- err
-				return
-			}
-			inputs <- input
-		}
-	}()
-
 	for {
-		select {
-		case <-ctx.Done():
-			log.Println("IO handler shutting down...")
-			return
-
-		case err := <-errs:
+		var input Input
+		if err := decoder.Decode(&input); err != nil {
 			if errors.Is(err, io.EOF) {
 				log.Println("Input stream closed, stopping IO action handler")
-				return
+			} else {
+				log.Printf("Error decoding input action, stopping IO action handler: %v", err)
 			}
-			log.Printf("Error decoding input action, stopping IO action handler: %v", err)
 			return
-
-		case input := <-inputs:
-			switch input.Action {
-			case LIST:
-				if sessions == nil {
-					log.Println("LIST action ignored: session management not available in this mode")
-					continue
-				}
-				e.Emit(Output{Action: LIST, Sessions: sessions.List()})
-
-			case DISCONNECT:
-				if sessions == nil {
-					log.Println("DISCONNECT action ignored: session management not available in this mode")
-					continue
-				}
-				// Remove emits the DISCONNECT event itself.
-				sessions.Remove(input.SessionId)
-				log.Printf("Disconnect requested for session %s", input.SessionId)
-
-			case SHUTDOWN:
-				log.Println("Shutdown action received from stdin")
-				if requestShutdown != nil {
-					requestShutdown("shutdown action from stdin")
-				}
-				return
-
-			default:
-				log.Printf("Unknown action received: %s", input.Action)
-			}
+		}
+		if sessions == nil && (input.Action == LIST || input.Action == DISCONNECT) {
+			log.Printf("%s action ignored: session management not available in this mode", input.Action)
+			continue
+		}
+		switch input.Action {
+		case LIST:
+			e.Emit(Output{Action: LIST, Sessions: sessions.List()})
+		case DISCONNECT:
+			// Remove emits the DISCONNECT event itself.
+			sessions.Remove(input.SessionId)
+			log.Printf("Disconnect requested for session %s", input.SessionId)
+		case SHUTDOWN:
+			log.Println("Shutdown action received from stdin")
+			shutdown()
+			return
+		default:
+			log.Printf("Unknown action received: %s", input.Action)
 		}
 	}
 }

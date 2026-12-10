@@ -10,11 +10,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"mtunnel-libp2p/internal/carrier"
 )
 
-const testTimeout = 20 * time.Second
+const (
+	testTimeout = 20 * time.Second
+	maxDatagram = 65535
+)
 
 // memPipe is one end of an in-memory packet pipe. While the shared outage flag is set
 // every packet is dropped, which is what a relay-to-direct migration looks like from here.
@@ -59,8 +60,6 @@ func (p *memPipe) Recv() ([]byte, error) {
 		return nil, net.ErrClosed
 	}
 }
-
-func (p *memPipe) MTU() int { return carrier.SessionMTU }
 
 func (p *memPipe) Close() error {
 	p.closeOnce.Do(func() { close(p.closed) })
@@ -312,67 +311,6 @@ func TestSessionSurvivesPipeOutage(t *testing.T) {
 	}
 }
 
-// TestFlowRemoveChecksIdentity is the ABA hazard: a reaped flow's late Close runs after
-// a new flow registered under the same address, and must not evict it.
-func TestFlowRemoveChecksIdentity(t *testing.T) {
-	t.Parallel()
-	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	l := newUDPListener(conn)
-	t.Cleanup(func() { _ = l.Close() })
-	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000}
-
-	stale, _ := l.flow(addr)
-	stale.lastActivity.Store(0)
-	l.closeIdle()
-	live, isNew := l.flow(addr)
-	if !isNew || live == stale {
-		t.Fatal("reaped flow was handed out again")
-	}
-	_ = stale.Close()
-
-	l.mu.Lock()
-	registered := l.flows[addr.String()]
-	l.mu.Unlock()
-	if registered != live {
-		t.Fatal("stale Close evicted the live flow")
-	}
-}
-
-// TestHandedOutFlowIsNotReaped: a datagram arriving for a flow the reaper is about to expire
-// must keep that flow alive, or the first request after an idle spell loses its response.
-func TestHandedOutFlowIsNotReaped(t *testing.T) {
-	t.Parallel()
-	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	l := newUDPListener(conn)
-	t.Cleanup(func() { _ = l.Close() })
-	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000}
-
-	f, _ := l.flow(addr)
-	f.lastActivity.Store(0)
-	if again, isNew := l.flow(addr); isNew || again != f {
-		t.Fatal("an existing flow was not handed out again")
-	}
-	l.closeIdle()
-
-	select {
-	case <-f.done:
-		t.Fatal("reaper closed a flow that was just handed a datagram")
-	default:
-	}
-	l.mu.Lock()
-	registered := l.flows[addr.String()]
-	l.mu.Unlock()
-	if registered != f {
-		t.Fatal("reaper removed a flow that was just handed a datagram")
-	}
-}
-
 // TestDoneFollowsPipe: a pipe that dies under a session ends its data plane visibly
 // rather than leaving virtual connections that can never carry a byte.
 func TestDoneFollowsPipe(t *testing.T) {
@@ -423,17 +361,6 @@ func TestCloseReleasesAccept(t *testing.T) {
 		})
 	}
 }
-
-func TestRejectsSmallPipe(t *testing.T) {
-	t.Parallel()
-	if _, err := NewClient(&smallPipe{}); err == nil {
-		t.Fatal("NewClient accepted a pipe below the session MTU")
-	}
-}
-
-type smallPipe struct{ memPipe }
-
-func (*smallPipe) MTU() int { return carrier.SessionMTU - 1 }
 
 // failingPipe starts failing every Send on demand, either at once or by blocking until Close.
 type failingPipe struct {
@@ -511,26 +438,6 @@ func TestCloseAfterPipeDiesUnderTraffic(t *testing.T) {
 				t.Fatal("Close hung after the pipe died under traffic")
 			}
 		})
-	}
-}
-
-// TestAcceptAfterCloseRefusesQueuedFlow: a flow still queued when the listener closes is
-// already shut, so handing it out would only start a forward that fails at once.
-func TestAcceptAfterCloseRefusesQueuedFlow(t *testing.T) {
-	t.Parallel()
-	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	l := newUDPListener(conn)
-	f, _ := l.flow(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000})
-	l.accept <- f
-	_ = l.Close()
-
-	for range 20 {
-		if c, err := l.Accept(); err == nil {
-			t.Fatalf("Accept after Close returned flow %s", c.RemoteAddr())
-		}
 	}
 }
 

@@ -79,14 +79,4 @@ type Config struct {
 	DirectDialTimeout time.Duration
 	Diagnostic        bool
 	RelayAddrs        []string
-
-	// Protocols is derived from the token on the client; the zero value means CurrentProtocols.
-	Protocols Protocols
-}
-
-func (c Config) protocols() Protocols {
-	if c.Protocols == (Protocols{}) {
-		return CurrentProtocols()
-	}
-	return c.Protocols
 }
