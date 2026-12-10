@@ -129,7 +129,7 @@ func TestParseSTUNServers(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got := parseSTUNServers(tt.in, false)
+			got := parseSTUNServers(tt.in)
 			if len(got) != tt.want {
 				t.Fatalf("parseSTUNServers(%v) returned %d URIs, want %d", tt.in, len(got), tt.want)
 			}

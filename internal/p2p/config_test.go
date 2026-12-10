@@ -85,3 +85,12 @@ func TestParseDHTMode(t *testing.T) {
 		})
 	}
 }
+
+func TestParseErrorNamesEveryValue(t *testing.T) {
+	t.Parallel()
+	_, err := ParseConnectionMode("automatic")
+	want := `unsupported connection mode "automatic" (want direct-only, direct-first, or relay-only)`
+	if err == nil || err.Error() != want {
+		t.Fatalf("ParseConnectionMode error = %v, want %s", err, want)
+	}
+}

@@ -10,12 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"mtunnel-libp2p/internal/carrier"
+	"mtunnel-libp2p/internal/endpoint"
 	"mtunnel-libp2p/internal/nat"
-	"mtunnel-libp2p/internal/negotiate"
-	"mtunnel-libp2p/internal/tier"
-	"mtunnel-libp2p/internal/transport"
-
-	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 // These tests drive the real fallback ladder - the real WireGuard device, the real
@@ -98,7 +95,7 @@ func (stubDeadlineConn) SetWriteDeadline(time.Time) error { return nil }
 // What the socket's own read deadlines are is deliberately *not* what the ladder runs
 // on. The kernel implements them and they simply work, so a hand-off tested against
 // one is tested against an implementation that cannot exhibit the failure mode the
-// test exists for - which is how finding 001 shipped green. Under punchedSubstrate
+// test exists for. Under punchedSubstrate
 // each end is wrapped exactly as Agent.Connect wraps a punched conn, so the deadline
 // implementation under test is the one the shipped binary runs on.
 func substratePair(t *testing.T, shape substrateShape) (net.Conn, net.Conn) {
@@ -134,171 +131,82 @@ func fixedAgent(substrate net.Conn, tag string) punchFactory {
 	}
 }
 
-// cascadeHostResult is what the host half of a ladder run ended on.
-type cascadeHostResult struct {
-	// served names the tier the host stood up, and rung is what it stood up, if one
-	// got that far.
-	served negotiate.Tier
-	rung   tier.Rung
-	// floor records the client giving up on every rung and naming the libp2p floor.
-	floor bool
-	// requested is every rung the client asked for, in order, the libp2p floor included.
-	requested []negotiate.Tier
-	err       error
+// hostCarrier records every rung the host was asked to serve. A refused rung fails
+// Serve at once, exactly as a host whose own rung failed: nothing is signalled back.
+type hostCarrier struct {
+	carrier.Carrier
+	refuse bool
+	served *[]carrier.ID
 }
 
-// serveCascadeCounterpart is the host half of the ladder.
-//
-// It is written out here rather than reused from serveUpperTiers because that
-// function is bound to a libp2p network.Stream and a SessionManager, neither of which
-// this test needs to make its point. The message sequence is the same one
-// serveUpperTiers implements, and every tier-building call is the production one.
-//
-// refuse names the rungs it acknowledges and then does not stand up. That is not a
-// contrived failure: it is exactly what a host whose Set.Serve returned an error
-// does, and it signals nothing back, because the client is running the same rung on
-// the same substrate and finds out for itself.
-func serveCascadeCounterpart(ctx context.Context, x *negotiate.Exchange, opts Options, ts tiers, peerHello negotiate.Hello, substrate net.Conn, t transport.Transport, refuse ...negotiate.Tier) cascadeHostResult {
-	var res cascadeHostResult
-
-	// next records what the client asked for before returning it. The record is the only
-	// way a test tells "the client tried the next rung and it failed" apart from "the
-	// client stopped asking" - both end at the floor, and only one of them is what a
-	// dead substrate should produce.
-	next := func() (negotiate.Attempt, error) {
-		attempt, err := receiveRungRequest(ctx, x)
-		if err == nil {
-			res.requested = append(res.requested, attempt.Tier)
-		}
-		return attempt, err
+func (c hostCarrier) Serve(ctx context.Context, substrate net.Conn, p carrier.Peer) (carrier.Link, error) {
+	*c.served = append(*c.served, c.ID())
+	if c.refuse {
+		return carrier.Link{}, errors.New("refused by test")
 	}
-
-	attempts := negotiate.EffectivePunchAttempts(punchAttemptsFor(opts), peerHello.PunchAttempts)
-	punched, err := punch(ctx, x, opts, false, "cascade-client", ts.ids.QUICFingerprint(), attempts, fixedAgent(substrate, "host"))
-	if err != nil {
-		res.err = fmt.Errorf("host punch: %w", err)
-		return res
-	}
-
-	session := tierSession(t.Network(), peerHello, punched)
-	pending, err := next()
-	for err == nil {
-		if pending.Tier == negotiate.TierLibp2p {
-			res.floor = true
-			return res
-		}
-		if err = sendRungAck(ctx, x, pending.Tier); err != nil {
-			break
-		}
-		if slices.Contains(refuse, pending.Tier) {
-			pending, err = next()
-			continue
-		}
-		rung, outcome, standErr := ts.set.Serve(ctx, pending.Tier, punched.conn, session)
-		if standErr != nil {
-			res.err = fmt.Errorf("stand up %s (%s): %w", pending.Tier, outcome, standErr)
-			return res
-		}
-		commit, commitErr := receiveRungRequest(ctx, x)
-		if commitErr != nil {
-			_ = rung.Close()
-			res.err = fmt.Errorf("receive %s commit: %w", pending.Tier, commitErr)
-			return res
-		}
-		if commit.Tier != pending.Tier || !commit.Commit {
-			_ = rung.Close()
-			res.err = fmt.Errorf("commit %+v for active tier %s", commit, pending.Tier)
-			return res
-		}
-		if commitErr = x.SendAttempt(ctx, commit); commitErr != nil {
-			_ = rung.Close()
-			res.err = fmt.Errorf("acknowledge %s commit: %w", pending.Tier, commitErr)
-			return res
-		}
-		res.served, res.rung = pending.Tier, rung
-		return res
-	}
-	res.err = err
-	return res
+	return c.Carrier.Serve(ctx, substrate, p)
 }
 
-// cascadeRun is one full two-sided ladder run over a shared substrate.
+// cascadeRun is one two-sided run: the client's climb against the production
+// negotiateHost, over one negotiate stream and one substrate pair.
 type cascadeRun struct {
-	client tierResult
-	host   cascadeHostResult
-	err    error
-	// tiers is the client's registry, kept so a test can ask it the same question
-	// serveRung asks in production - whether an error means the substrate is gone -
-	// rather than matching on a sentinel the tunnel package is not supposed to know.
-	tiers tiers
+	client  plane
+	err     error
+	host    plane
+	hostErr error
+	served  []carrier.ID
 }
 
-// runCascade wires a client and a host onto one negotiate stream and one substrate
-// pair, and runs the ladder to whatever it settles on. Both halves run concurrently
-// because they have to: the acknowledgement each rung waits for comes from the other
-// side, and the QUIC rung's Accept does not return until the client dials it.
-func runCascade(t *testing.T, shape substrateShape, network transport.Network, refuse ...negotiate.Tier) cascadeRun {
+func runCascade(t *testing.T, shape substrateShape, network endpoint.Network, refuse ...carrier.ID) cascadeRun {
 	t.Helper()
 
 	opts := Options{HandshakeTimeout: cascadeHandshakeTimeout}
-	clientTiers, err := newTiers(opts)
-	if err != nil {
-		t.Fatalf("client tiers: %v", err)
-	}
-	hostTiers, err := newTiers(opts)
-	if err != nil {
-		t.Fatalf("host tiers: %v", err)
-	}
+	client := testEnv(t, opts, network.Datagram())
+	host := testEnv(t, opts, network.Datagram())
+	clientSub, hostSub := substratePair(t, shape)
+	client.newAgent = fixedAgent(clientSub, "client")
+	host.newAgent = fixedAgent(hostSub, "host")
 
-	forwarder, err := transportFor(network, false)
-	if err != nil {
-		t.Fatalf("transport for %q: %v", network, err)
+	var run cascadeRun
+	for i, c := range host.carriers {
+		host.carriers[i] = hostCarrier{Carrier: c, refuse: slices.Contains(refuse, c.ID()), served: &run.served}
 	}
 
 	clientSignal, hostSignal := connPair(t)
-	clientSub, hostSub := substratePair(t, shape)
-
-	cascade := []negotiate.Tier{negotiate.TierWireGuard, negotiate.TierQUIC, negotiate.TierLibp2p}
-	clientHello := negotiate.Hello{SupportedTiers: cascade, WireGuardPubKey: clientTiers.ids.WireGuardPublicKey()}
-	hostHello := negotiate.Hello{SupportedTiers: cascade, WireGuardPubKey: hostTiers.ids.WireGuardPublicKey()}
-
 	ctx, cancel := context.WithTimeout(context.Background(), cascadeDeadline)
 	defer cancel()
 
-	served := make(chan cascadeHostResult, 1)
+	hostDone := make(chan struct{})
 	go func() {
-		served <- serveCascadeCounterpart(ctx, negotiate.NewExchange(hostSignal), opts, hostTiers, clientHello, hostSub, forwarder, refuse...)
+		defer close(hostDone)
+		run.host, run.hostErr = host.negotiateHost(ctx, NewExchange(hostSignal), "cascade-client")
 	}()
 
-	result, clientErr := climbCascade(
-		ctx,
-		negotiate.NewExchange(clientSignal),
-		opts,
-		clientTiers,
-		hostHello,
-		peer.ID("cascade-host"),
-		forwarder.Network(),
-		cascade,
-		fixedAgent(clientSub, "client"),
-	)
+	x := NewExchange(clientSignal)
+	local := client.hello()
+	_, peerHello, err := exchangeHello(ctx, x, local, negotiateTimeout)
+	if err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	cascade, err := RequiredCascade(local, peerHello)
+	if err != nil {
+		t.Fatalf("cascade: %v", err)
+	}
+	run.client, run.err = client.climb(ctx, x, peerHello, cascade, "cascade-host", false)
 
-	var host cascadeHostResult
 	select {
-	case host = <-served:
+	case <-hostDone:
 	case <-ctx.Done():
 		t.Fatal("host half of the cascade never finished")
 	}
-
-	if clientErr == nil {
-		t.Cleanup(func() { _ = result.close() })
-	}
-	if host.rung.Close != nil {
-		t.Cleanup(func() { _ = host.rung.Close() })
-	}
-	return cascadeRun{client: result, host: host, err: clientErr, tiers: clientTiers}
+	t.Cleanup(func() {
+		_ = run.client.close()
+		_ = run.host.close()
+	})
+	return run
 }
 
-// TestCascadeFallsBackFromWireGuardToQUIC is the test M4 exists for. The client tries
+// TestCascadeFallsBackFromWireGuardToQUIC: the client tries
 // WireGuard, gets nothing back, tears it down, and brings QUIC up on the very same
 // punched conn - and the tunnel then carries bytes, which is a stronger claim than
 // "the handshake completed".
@@ -324,23 +232,23 @@ func TestCascadeFallsBackFromWireGuardToQUIC(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			run := runCascade(t, tc.shape, transport.NetworkTCP, negotiate.TierWireGuard)
+			run := runCascade(t, tc.shape, endpoint.TCP, carrier.WireGuard)
 			if run.err != nil {
-				t.Fatalf("climbCascade: %v (host: %+v)", run.err, run.host)
+				t.Fatalf("climb: %v (host: %v)", run.err, run.hostErr)
 			}
-			if run.host.err != nil {
-				t.Fatalf("host half: %v", run.host.err)
+			if run.hostErr != nil {
+				t.Fatalf("host half: %v", run.hostErr)
 			}
-			if run.client.selected != negotiate.TierQUIC {
-				t.Fatalf("client settled on tier %q, want %q", run.client.selected, negotiate.TierQUIC)
+			if run.client.id != carrier.QUIC {
+				t.Fatalf("client settled on tier %q, want %q", run.client.id, carrier.QUIC)
 			}
-			if run.host.served != negotiate.TierQUIC {
-				t.Fatalf("host stood up tier %q, want %q", run.host.served, negotiate.TierQUIC)
+			if run.host.id != carrier.QUIC {
+				t.Fatalf("host stood up tier %q, want %q", run.host.id, carrier.QUIC)
 			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), cascadeDeadline)
 			defer cancel()
-			echoThrough(t, ctx, run.client.opener, run.host.rung.Acceptor)
+			echoThrough(t, ctx, run.client.link.Opener, run.host.link.Acceptor)
 		})
 	}
 }
@@ -352,22 +260,22 @@ func TestCascadeFallsBackFromWireGuardToQUIC(t *testing.T) {
 func TestCascadeExhaustsEveryRung(t *testing.T) {
 	t.Parallel()
 
-	run := runCascade(t, punchedSubstrate, transport.NetworkTCP, negotiate.TierWireGuard, negotiate.TierQUIC)
+	run := runCascade(t, punchedSubstrate, endpoint.TCP, carrier.WireGuard, carrier.QUIC)
 	if run.err == nil {
-		t.Fatalf("climbCascade unexpectedly succeeded on tier %q", run.client.selected)
+		t.Fatalf("climb unexpectedly succeeded on tier %q", run.client.id)
 	}
-	if run.host.err != nil {
-		t.Fatalf("host half: %v", run.host.err)
+	if run.hostErr != nil {
+		t.Fatalf("host half: %v", run.hostErr)
 	}
-	if !run.host.floor {
-		t.Error("host was never told the client had fallen to the libp2p floor")
+	if run.host.id != carrier.Libp2p {
+		t.Errorf("host settled on %q, want the libp2p floor the client named", run.host.id)
 	}
-	// Every rung, in order, and only then the floor. This is the baseline the abandoned
-	// substrate case below is measured against - both end on the floor, and what tells
-	// them apart is how much of the ladder the client got through first.
-	want := []negotiate.Tier{negotiate.TierWireGuard, negotiate.TierQUIC, negotiate.TierLibp2p}
-	if !slices.Equal(run.host.requested, want) {
-		t.Errorf("client requested %v, want %v", run.host.requested, want)
+	// Every rung, in order. This is the baseline the abandoned substrate case below is
+	// measured against: both end on the floor, and what tells them apart is how much of
+	// the ladder the client got through first.
+	want := []carrier.ID{carrier.WireGuard, carrier.QUIC}
+	if !slices.Equal(run.served, want) {
+		t.Errorf("host was asked for %v, want %v", run.served, want)
 	}
 }
 
@@ -385,25 +293,25 @@ func TestCascadeExhaustsEveryRung(t *testing.T) {
 func TestCascadeStopsWhenTheSubstrateIsAbandoned(t *testing.T) {
 	t.Parallel()
 
-	run := runCascade(t, stubDeadlineSubstrate, transport.NetworkTCP, negotiate.TierWireGuard)
+	run := runCascade(t, stubDeadlineSubstrate, endpoint.TCP, carrier.WireGuard)
 	if run.err == nil {
-		t.Fatalf("climbCascade unexpectedly succeeded on tier %q", run.client.selected)
+		t.Fatalf("climb unexpectedly succeeded on tier %q", run.client.id)
 	}
-	if !run.tiers.set.SubstrateAbandoned(run.err) {
-		t.Errorf("climbCascade error = %v, want one reporting an abandoned substrate", run.err)
+	if !errors.Is(run.err, carrier.ErrSubstrateAbandoned) {
+		t.Errorf("climb error = %v, want one reporting an abandoned substrate", run.err)
 	}
-	if run.host.err != nil {
-		t.Fatalf("host half: %v", run.host.err)
+	if run.hostErr != nil {
+		t.Fatalf("host half: %v", run.hostErr)
 	}
 
 	// The whole point: WireGuard, then straight to the floor. A QUIC request in here
 	// means the client tried a rung on a conn that was already closed.
-	want := []negotiate.Tier{negotiate.TierWireGuard, negotiate.TierLibp2p}
-	if !slices.Equal(run.host.requested, want) {
-		t.Errorf("client requested %v, want %v - it kept climbing on a dead substrate", run.host.requested, want)
+	want := []carrier.ID{carrier.WireGuard}
+	if !slices.Equal(run.served, want) {
+		t.Errorf("host was asked for %v, want %v - the client kept climbing on a dead substrate", run.served, want)
 	}
-	if !run.host.floor {
-		t.Error("host was never told the client had fallen to the libp2p floor")
+	if run.host.id != carrier.Libp2p {
+		t.Errorf("host settled on %q, want the libp2p floor the client named", run.host.id)
 	}
 }
 
@@ -415,26 +323,26 @@ func TestCascadeStopsWhenTheSubstrateIsAbandoned(t *testing.T) {
 func TestCascadeCarriesForwardedUDP(t *testing.T) {
 	t.Parallel()
 
-	run := runCascade(t, punchedSubstrate, transport.NetworkUDP, negotiate.TierWireGuard)
+	run := runCascade(t, punchedSubstrate, endpoint.UDP, carrier.WireGuard)
 	if run.err != nil {
-		t.Fatalf("climbCascade: %v (host: %+v)", run.err, run.host)
+		t.Fatalf("climb: %v (host: %v)", run.err, run.hostErr)
 	}
-	if run.host.err != nil {
-		t.Fatalf("host half: %v", run.host.err)
+	if run.hostErr != nil {
+		t.Fatalf("host half: %v", run.hostErr)
 	}
-	if run.client.selected != negotiate.TierQUIC {
-		t.Fatalf("client settled on tier %q, want %q", run.client.selected, negotiate.TierQUIC)
+	if run.client.id != carrier.QUIC {
+		t.Fatalf("client settled on tier %q, want %q", run.client.id, carrier.QUIC)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), cascadeDeadline)
 	defer cancel()
-	echoThrough(t, ctx, run.client.opener, run.host.rung.Acceptor)
+	echoThrough(t, ctx, run.client.link.Opener, run.host.link.Acceptor)
 }
 
 // echoThrough opens one forwarded connection over the winning tier and bounces a
 // payload off the host end of it, which is the only evidence that the tier is
 // actually carrying traffic rather than merely built.
-func echoThrough(t *testing.T, ctx context.Context, opener transport.Opener, acceptor tier.Acceptor) {
+func echoThrough(t *testing.T, ctx context.Context, opener endpoint.Opener, acceptor endpoint.Acceptor) {
 	t.Helper()
 
 	const payload = "cascade round trip"

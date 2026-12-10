@@ -14,14 +14,12 @@ import (
 	"syscall"
 	"time"
 
-	"mtunnel-libp2p/internal/control"
+	"mtunnel-libp2p/internal/endpoint"
 	"mtunnel-libp2p/internal/nat"
 	"mtunnel-libp2p/internal/p2p"
-	"mtunnel-libp2p/internal/transport"
 	"mtunnel-libp2p/internal/tunnel"
 
 	"github.com/libp2p/go-libp2p/core/host"
-	"github.com/libp2p/go-libp2p/core/metrics"
 )
 
 func main() {
@@ -43,16 +41,10 @@ func main() {
 
 	flag.Parse()
 
-	emitter := control.NewEmitter(os.Stdout)
+	emitter := tunnel.NewEmitter(os.Stdout)
 
-	// Two checks, because they answer different questions: ParseNetwork validates the
-	// spelling and turns the flag into the typed value everything downstream passes
-	// around, and NetworkSupported asks whether this build has a forwarder for it.
-	network, err := transport.ParseNetwork(*networkFlag)
+	ep, err := endpoint.Parse(*networkFlag)
 	if err != nil {
-		log.Fatalf("Invalid network type: %v", err)
-	}
-	if err := tunnel.NetworkSupported(network); err != nil {
 		log.Fatalf("Invalid network type: %v", err)
 	}
 
@@ -88,10 +80,7 @@ func main() {
 	if *punchGatherTimeout <= 0 {
 		log.Fatal("Punch gather timeout must be positive")
 	}
-	// Capped at the wire type's range rather than at some policy maximum: the count is
-	// advertised as a uint8 in the Hello, so anything above 255 could not be sent, and
-	// silently truncating it would give the peer a different number than the one asked
-	// for - which is the one thing the lockstep retry cannot survive.
+	// The count travels as a uint8; truncating it would desync the lockstep retry.
 	if *punchAttempts < 1 || *punchAttempts > math.MaxUint8 {
 		log.Fatalf("Punch attempts must be between 1 and %d", math.MaxUint8)
 	}
@@ -99,11 +88,7 @@ func main() {
 		log.Fatal("Handshake timeout must be positive")
 	}
 	if *diagnostic {
-		// Debug level, not the handler default: the tunnel tiers narrate at that
-		// level on purpose, because wireguard-go logs a line per handshake and per
-		// keepalive and that volume only belongs in a diagnostic run. Leaving the
-		// handler at Info would discard exactly the packet-level detail this flag
-		// exists to produce.
+		// Debug level: the carriers' per-packet logs only belong in a diagnostic run.
 		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	}
 	p2pConfig := p2p.Config{
@@ -116,18 +101,14 @@ func main() {
 	}
 	p2pConfig.RelayAddrs = splitList(*relaysFlag)
 
-	// A single, signal-aware root context drives shutdown for both roles: it is
-	// cancelled on the first interrupt/termination signal and can also be cancelled
-	// from within (e.g. a stdin SHUTDOWN action).
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var h host.Host
-	var bandwidth *metrics.BandwidthCounter
 	if *token == "" {
-		h, bandwidth, err = p2p.NewServerHost(p2pConfig)
+		h, err = p2p.NewServerHost(p2pConfig)
 	} else {
-		h, bandwidth, err = p2p.NewClientHost(p2pConfig)
+		h, err = p2p.NewClientHost(p2pConfig)
 	}
 	if err != nil {
 		fatal(emitter, "Failed to initialize peer", err)
@@ -135,7 +116,6 @@ func main() {
 
 	opts := tunnel.Options{
 		P2P:                p2pConfig,
-		Bandwidth:          bandwidth,
 		STUNServers:        splitList(*stunServersFlag),
 		PunchTimeout:       *punchTimeout,
 		PunchGatherTimeout: *punchGatherTimeout,
@@ -151,7 +131,7 @@ func main() {
 		slog.Info("test_configuration",
 			"commit_sha", buildRevision(),
 			"role", role,
-			"network", string(network),
+			"network", string(ep.Network()),
 			"connection_mode", connectionMode,
 			"transport", transportMode,
 			"dht_mode", dhtMode,
@@ -167,7 +147,7 @@ func main() {
 		)
 	}
 	if *token == "" {
-		err = tunnel.RunHost(ctx, h, emitter, network, *port, opts)
+		err = tunnel.RunHost(ctx, h, emitter, ep, *port, opts)
 	} else {
 		err = tunnel.RunClient(ctx, h, emitter, *token, *port, opts)
 	}
@@ -176,10 +156,6 @@ func main() {
 	}
 }
 
-// splitList parses a comma-separated flag value into its trimmed, non-empty
-// entries. It returns nil for an empty value, which every consumer reads as "not
-// configured" and answers with its own default - so passing the flag with an empty
-// value is the same as omitting it.
 func splitList(value string) []string {
 	var out []string
 	for entry := range strings.SplitSeq(value, ",") {
@@ -203,11 +179,9 @@ func buildRevision() string {
 	return "unknown"
 }
 
-// fatal reports an error both as a JSON event (so a supervising process can see it)
-// and on the standard logger, then terminates the process.
-func fatal(emitter *control.Emitter, msg string, err error) {
-	emitter.Emit(control.Output{
-		Action: control.ERROR,
+func fatal(emitter *tunnel.Emitter, msg string, err error) {
+	emitter.Emit(tunnel.Output{
+		Action: tunnel.ERROR,
 		Error:  fmt.Sprintf("%s: %v", msg, err),
 	})
 	log.Fatalf("%s: %v", msg, err)

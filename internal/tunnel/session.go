@@ -1,304 +1,338 @@
 package tunnel
 
 import (
-	"slices"
-	"strings"
+	"context"
+	"log"
 	"sync"
-	"time"
 
-	"mtunnel-libp2p/internal/control"
-	"mtunnel-libp2p/internal/negotiate"
+	"mtunnel-libp2p/internal/carrier"
+	"mtunnel-libp2p/internal/endpoint"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
-// Session tracks one connected peer and the tunnel streams it currently has open.
-type Session struct {
-	ID        peer.ID
-	Conn      network.Conn
-	CreatedAt time.Time
-	// Tier is the data plane the peer's forwarded connections actually ride, fixed
-	// for the session's whole life: it is resolved by the negotiate exchange before
-	// any forwarded connection can exist, and there is no mid-session renegotiation.
-	Tier negotiate.Tier
-	// streams counts the tunnel streams the peer currently has open. A client opens
-	// one stream per forwarded connection, all multiplexed over a single libp2p
-	// connection, so a peer may have several at once.
-	streams int
+// hostPeer outlives the peer's session, which exists only while forwarded streams do.
+type hostPeer struct {
+	link  *link
+	plane plane
+	stop  context.CancelFunc
 }
 
-// peerTier is a tier registered for a peer, and the hook that tears it down.
-//
-// It is keyed separately from Session rather than stored on it because the two have
-// different lifetimes: a tier is registered as soon as it comes up, before the peer
-// opens its first forwarded connection, and stays registered across the gaps when the
-// peer has none open and therefore has no session at all.
-type peerTier struct {
-	tier negotiate.Tier
-	stop func()
-}
-
-// Age reports how long the session has existed.
-func (s *Session) Age() time.Duration {
-	return time.Since(s.CreatedAt)
-}
-
-// SessionManager tracks connected peers for the host role, emitting CONNECTED and
-// DISCONNECT events through its emitter as peers come and go. It satisfies
-// control.Sessions so the control channel can list and disconnect peers.
+// SessionManager emits exactly one CONNECTED when a peer's first forwarded stream begins and one
+// DISCONNECT when its last ends, however many streams share the peer's connection.
 type SessionManager struct {
 	mu       sync.Mutex
-	sessions map[peer.ID]*Session
-	tiers    map[peer.ID]*peerTier
-	network  network.Network
-	emitter  *control.Emitter
+	sessions    map[peer.ID]int
+	peers       map[peer.ID]*hostPeer
+	negotiating map[peer.ID]int
+	network     network.Network
+	emitter  *Emitter
 
-	// handlers tracks in-flight stream handlers so Shutdown can wait for them.
-	handlers sync.WaitGroup
-	// closing is set once Shutdown begins; afterwards BeginStream refuses new
-	// streams so handlers.Wait cannot race a late handlers.Add.
+	handlers    sync.WaitGroup
+	negotiators sync.WaitGroup
+	// closing is set under mu, the same lock every Add takes, so no Add races Wait.
 	closing bool
 }
 
-// NewSessionManager returns a SessionManager that emits events through emitter.
-func NewSessionManager(network network.Network, emitter *control.Emitter) *SessionManager {
+func NewSessionManager(network network.Network, emitter *Emitter) *SessionManager {
 	return &SessionManager{
-		sessions: make(map[peer.ID]*Session),
-		tiers:    make(map[peer.ID]*peerTier),
-		network:  network,
-		emitter:  emitter,
+		sessions:    make(map[peer.ID]int),
+		peers:       make(map[peer.ID]*hostPeer),
+		negotiating: make(map[peer.ID]int),
+		network:     network,
+		emitter:     emitter,
 	}
 }
 
-// RegisterTier records that peer id's forwarded connections now ride tier, and that
-// stop retires whatever carries it. It returns a handle to pass to UnregisterTier.
-//
-// stop is what lets Remove and Shutdown reach a data plane libp2p cannot: resetting
-// libp2p streams unblocks the libp2p tier and nothing else.
-//
-// Registering while shutting down does not take: it stops the new tier instead, so a
-// tier that came up in the window between Shutdown starting and its own context
-// noticing cannot outlive the manager.
-func (sm *SessionManager) RegisterTier(id peer.ID, tier negotiate.Tier, stop func()) *peerTier {
-	entry := &peerTier{tier: tier, stop: stop}
-
-	sm.mu.Lock()
-	if sm.closing {
-		sm.mu.Unlock()
-		stop()
-		return nil
-	}
-	displaced := sm.tiers[id]
-	sm.tiers[id] = entry
-	sm.mu.Unlock()
-
-	// Invoked outside the lock: a tier's teardown unregisters itself, which takes
-	// this same mutex.
-	if displaced != nil {
-		// A peer that negotiated a second tier before its first finished unwinding.
-		// Only one can carry its traffic, so retire the predecessor rather than leak
-		// its device and substrate.
-		displaced.stop()
-	}
-	return entry
-}
-
-// UnregisterTier removes a tier registration made by RegisterTier. It is a no-op for
-// a nil entry, so a caller can defer it unconditionally on RegisterTier's result.
-//
-// Like flowTable.remove it checks identity before evicting: a tier goroutine can
-// still be unwinding when the peer reconnects and registers a replacement, and
-// keying on the peer alone would evict the live one.
-func (sm *SessionManager) UnregisterTier(id peer.ID, entry *peerTier) {
-	if entry == nil {
-		return
-	}
-
+func (sm *SessionManager) beginNegotiation(id peer.ID) bool {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-
-	if sm.tiers[id] == entry {
-		delete(sm.tiers, id)
-	}
-}
-
-// BeginStream registers the start of one tunnel stream from peer id and reports
-// whether the caller may serve it. The first stream from a peer creates the
-// session and emits a single CONNECTED event; further concurrent streams from the
-// same peer only increment the active-stream count. It returns false once the
-// manager is shutting down, in which case the caller must not serve the stream and
-// must not call EndStream.
-//
-// Every BeginStream that returns true must be paired with exactly one EndStream.
-func (sm *SessionManager) BeginStream(id peer.ID, conn network.Conn) bool {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
 	if sm.closing {
 		return false
 	}
+	sm.negotiators.Add(1)
+	sm.negotiating[id]++
+	return true
+}
 
+func (sm *SessionManager) endNegotiation(id peer.ID) {
+	sm.mu.Lock()
+	if sm.negotiating[id]--; sm.negotiating[id] <= 0 {
+		delete(sm.negotiating, id)
+	}
+	sm.mu.Unlock()
+	sm.negotiators.Done()
+}
+
+// attach retires any plane hp displaces; during shutdown it retires hp instead.
+func (sm *SessionManager) attach(id peer.ID, hp *hostPeer) {
+	sm.mu.Lock()
+	if sm.closing {
+		sm.mu.Unlock()
+		hp.stop()
+		return
+	}
+	displaced := sm.peers[id]
+	sm.peers[id] = hp
+	sm.mu.Unlock()
+	if displaced != nil {
+		displaced.stop()
+	}
+}
+
+// detach checks identity: a stale plane may still be unwinding after its replacement attached.
+func (sm *SessionManager) detach(id peer.ID, hp *hostPeer) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.peers[id] == hp {
+		delete(sm.peers, id)
+	}
+}
+
+// If BeginStream returns true the caller must call EndStream exactly once.
+func (sm *SessionManager) BeginStream(id peer.ID, conn network.Conn) bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.closing {
+		return false
+	}
 	sm.handlers.Add(1)
-
-	if session, ok := sm.sessions[id]; ok {
-		session.streams++
+	sm.sessions[id]++
+	if sm.sessions[id] > 1 {
 		return true
 	}
 
-	// A peer with no registered tier is on the libp2p floor: that is the tier whose
-	// streams arrive with nothing else set up, so the absence of a registration is
-	// itself the answer rather than a missing value.
-	tier := negotiate.TierLibp2p
-	if entry, ok := sm.tiers[id]; ok {
-		tier = entry.tier
+	tier := carrier.Libp2p
+	if hp, ok := sm.peers[id]; ok {
+		tier = hp.plane.id
 	}
-
-	sm.sessions[id] = &Session{
-		ID:        id,
-		Conn:      conn,
-		CreatedAt: time.Now(),
-		Tier:      tier,
-		streams:   1,
-	}
-
-	sm.emitter.Emit(control.Output{
-		Action:    control.CONNECTED,
+	sm.emitter.Emit(Output{
+		Action:    CONNECTED,
 		SessionId: id,
 		Addr:      conn.RemoteMultiaddr().String(),
 		Tier:      tier,
 	})
-
 	return true
 }
 
-// EndStream records that one tunnel stream from peer id has finished. The session
-// - and its single DISCONNECT event - is removed only when the peer's last active
-// stream ends, so one connection closing no longer tears down its siblings. The
-// finished stream is closed by its own handler; EndStream never touches other
-// streams.
 func (sm *SessionManager) EndStream(id peer.ID) {
 	sm.mu.Lock()
-	if session, ok := sm.sessions[id]; ok {
-		session.streams--
-		if session.streams <= 0 {
+	if n, ok := sm.sessions[id]; ok {
+		if n <= 1 {
 			delete(sm.sessions, id)
-			sm.emitter.Emit(control.Output{
-				Action:    control.DISCONNECT,
-				SessionId: id,
-			})
+			sm.emitter.Emit(Output{Action: DISCONNECT, SessionId: id})
+		} else {
+			sm.sessions[id] = n - 1
 		}
 	}
 	sm.mu.Unlock()
-
 	sm.handlers.Done()
 }
 
-// Remove forcibly disconnects a peer in response to an operator request: it resets
-// every active tunnel stream, closes the underlying connection, and emits a single
-// DISCONNECT event. Ordinary per-stream completion is handled by EndStream instead.
-// Disconnecting a peer with no active session is a no-op, so it never emits a
-// spurious event for an already-gone peer.
+// A peer with no session gets Bye; one still negotiating (its punch may time out first) is reset to retry.
+func (sm *SessionManager) adoptControl(id peer.ID, s ctrlStream) {
+	sm.mu.Lock()
+	hp := sm.peers[id]
+	pending := sm.negotiating[id] > 0
+	sm.mu.Unlock()
+	switch {
+	case hp != nil:
+		hp.link.adopt(s)
+	case pending:
+		_ = s.Reset()
+	default:
+		sendBye(s)
+	}
+}
+
 func (sm *SessionManager) Remove(id peer.ID) {
 	sm.mu.Lock()
 	if _, ok := sm.sessions[id]; !ok {
 		sm.mu.Unlock()
 		return
 	}
-
-	// Retiring the peer's tier is what severs a data plane that is not made of
-	// libp2p streams; the resets below reach the libp2p tier and nothing else.
-	entry := sm.tiers[id]
-	delete(sm.tiers, id)
-
-	for _, conn := range sm.network.ConnsToPeer(id) {
-		for _, s := range conn.GetStreams() {
-			s.Reset()
-		}
-	}
-	sm.network.ClosePeer(id)
-
-	delete(sm.sessions, id)
-	sm.emitter.Emit(control.Output{
-		Action:    control.DISCONNECT,
-		SessionId: id,
-	})
+	hp := sm.peers[id]
+	delete(sm.peers, id)
 	sm.mu.Unlock()
 
-	// Invoked outside the lock: a tier's teardown unregisters itself, which takes
-	// this same mutex.
-	if entry != nil {
-		entry.stop()
+	// Bye is written outside the lock, so re-check the session to keep its DISCONNECT single;
+	// the peer is closed regardless, since a legacy client never reads Bye.
+	if hp != nil {
+		hp.link.bye()
+	}
+	sm.mu.Lock()
+	sm.closePeer(id)
+	if _, ok := sm.sessions[id]; ok {
+		delete(sm.sessions, id)
+		sm.emitter.Emit(Output{Action: DISCONNECT, SessionId: id})
+	}
+	sm.mu.Unlock()
+
+	if hp != nil {
+		hp.stop()
 	}
 }
 
-// List returns the IDs of the currently connected peers.
 func (sm *SessionManager) List() []peer.ID {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-
 	var ids []peer.ID
 	for id := range sm.sessions {
 		ids = append(ids, id)
 	}
-
 	return ids
 }
 
-// ActiveTier names the data plane the host's forwarded connections are currently
-// riding, for the periodic diagnostics record. With no session open it reports
-// nothing; with peers on different tiers it reports each distinct one once, sorted.
-// A host serves whichever tier each client negotiated for itself, so collapsing that
-// to a single value would mean picking a winner arbitrarily.
-func (sm *SessionManager) ActiveTier() string {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
-	var tiers []negotiate.Tier
-	for _, session := range sm.sessions {
-		if !slices.Contains(tiers, session.Tier) {
-			tiers = append(tiers, session.Tier)
-		}
-	}
-	slices.Sort(tiers)
-
-	// Rendered only here, at the edge, because the diagnostic record wants one
-	// field rather than a list. Everything above this line is still a tier.
-	return strings.Join(tiersToStrings(tiers), ",")
-}
-
-// Shutdown stops accepting new tunnel streams, forcibly resets every active one,
-// and waits for their handlers to finish. It emits no per-session DISCONNECT events
-// because the whole tunnel is going away. After Shutdown returns the manager
-// permanently refuses further streams.
 func (sm *SessionManager) Shutdown() {
 	sm.mu.Lock()
 	sm.closing = true
-	stops := make([]func(), 0, len(sm.tiers))
-	for _, entry := range sm.tiers {
-		stops = append(stops, entry.stop)
-	}
-	sm.tiers = make(map[peer.ID]*peerTier)
-	for id := range sm.sessions {
-		for _, conn := range sm.network.ConnsToPeer(id) {
-			for _, s := range conn.GetStreams() {
-				s.Reset()
-			}
-		}
-		sm.network.ClosePeer(id)
-	}
-	sm.sessions = make(map[peer.ID]*Session)
+	peers := sm.peers
+	sm.peers = make(map[peer.ID]*hostPeer)
 	sm.mu.Unlock()
 
-	// Invoked outside the lock, and before the wait below: these are what unblock
-	// handlers on a non-libp2p tier, whose connections the resets above never
-	// touched, so waiting first could wait forever. A tier's teardown also
-	// unregisters itself, which takes this same mutex.
-	for _, stop := range stops {
-		stop()
+	// Peers stop first: stream resets never reach a plane above the floor, and a negotiator
+	// serving one returns only after its forwards drain.
+	for _, hp := range peers {
+		hp.link.bye()
+		hp.stop()
 	}
 
-	// Safe from an Add/Wait race: closing is now set under the same lock that
-	// BeginStream takes, so no handler can call handlers.Add after this point.
+	sm.mu.Lock()
+	for id := range sm.sessions {
+		sm.closePeer(id)
+	}
+	sm.sessions = make(map[peer.ID]int)
+	sm.mu.Unlock()
 	sm.handlers.Wait()
+	sm.negotiators.Wait()
+}
+
+func (sm *SessionManager) closePeer(id peer.ID) {
+	for _, conn := range sm.network.ConnsToPeer(id) {
+		for _, s := range conn.GetStreams() {
+			_ = s.Reset()
+		}
+	}
+	_ = sm.network.ClosePeer(id)
+}
+
+// desynced: the negotiate stream is reset only after the peer is attached, because the reset
+// prompts the client to reopen its control link, and a reopen arriving first would get Bye.
+func (sm *SessionManager) servePeer(ctx context.Context, s network.Stream, p plane, ep endpoint.Endpoint, port int, desynced bool) {
+	conn := s.Conn()
+	remote := conn.RemotePeer()
+	planeCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	hp := &hostPeer{link: newLink(s), plane: p, stop: stop}
+	sm.attach(remote, hp)
+	defer sm.detach(remote, hp)
+	if desynced {
+		_ = s.Reset()
+	}
+
+	gone, stopGone := peerGone(sm.network, remote)
+	defer stopGone()
+
+	var live streamSet
+	var teardown sync.WaitGroup
+	teardown.Go(func() {
+		hp.link.run(planeCtx, gone, nil)
+		stop()
+		hp.link.close()
+		_ = p.close()
+		// A WireGuard conn whose device stopped blocks in Read forever; only closing the stream releases it.
+		live.closeAll()
+	})
+	if p.link.Acceptor != nil {
+		sm.acceptLoop(planeCtx, conn, p, ep, port, &live)
+		stop()
+	}
+	teardown.Wait()
+}
+
+func (sm *SessionManager) acceptLoop(ctx context.Context, conn network.Conn, p plane, ep endpoint.Endpoint, port int, live *streamSet) {
+	var handlers sync.WaitGroup
+	defer handlers.Wait()
+
+	remote := conn.RemotePeer()
+	for {
+		s, err := p.link.Acceptor.AcceptStream(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("%s listener for %s stopped: %v", p.id, remote, err)
+			}
+			return
+		}
+		if !live.add(s) {
+			_ = s.Close()
+			return
+		}
+		if !sm.BeginStream(remote, conn) {
+			live.remove(s)
+			_ = s.Close()
+			return
+		}
+		handlers.Go(func() {
+			defer sm.EndStream(remote)
+			defer live.remove(s)
+			handleHostStream(ctx, ep, s, remote, port)
+		})
+	}
+}
+
+type streamSet struct {
+	mu      sync.Mutex
+	streams map[endpoint.Stream]struct{}
+	closed  bool
+}
+
+func (set *streamSet) add(s endpoint.Stream) bool {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	if set.closed {
+		return false
+	}
+	if set.streams == nil {
+		set.streams = make(map[endpoint.Stream]struct{})
+	}
+	set.streams[s] = struct{}{}
+	return true
+}
+
+func (set *streamSet) remove(s endpoint.Stream) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	delete(set.streams, s)
+}
+
+func (set *streamSet) closeAll() {
+	set.mu.Lock()
+	set.closed = true
+	streams := set.streams
+	set.streams = nil
+	set.mu.Unlock()
+	for s := range streams {
+		_ = s.Close()
+	}
+}
+
+// One connection closing is not a disconnect: libp2p cycles relay and direct connections while punching.
+func peerGone(n network.Network, id peer.ID) (gone <-chan struct{}, stop func()) {
+	ch := make(chan struct{})
+	var once sync.Once
+	check := func() {
+		if n.Connectedness(id) == network.NotConnected {
+			once.Do(func() { close(ch) })
+		}
+	}
+	notifiee := &network.NotifyBundle{DisconnectedF: func(_ network.Network, c network.Conn) {
+		if c.RemotePeer() == id {
+			check()
+		}
+	}}
+	n.Notify(notifiee)
+	// Notify does not replay a disconnect that happened before it.
+	check()
+	return ch, func() { n.StopNotify(notifiee) }
 }

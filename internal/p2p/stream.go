@@ -12,49 +12,25 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 )
 
-// streamOpenTimeout bounds how long opening a tunnel stream may take; it can
-// involve dialing and upgrading the connection to the host.
 const streamOpenTimeout = 30 * time.Second
 
-// streamReason names why a stream was opened the way it was: which connection
-// policy produced it, or - for the negotiate stream - that it predates any policy
-// decision. It is not decoration. libp2p records it as the reason a limited
-// (circuit-relay) connection was permitted, and it is the field that distinguishes
-// a relay stream that was asked for from one that was fallen back to, which is the
-// distinction every relay investigation starts from.
-type streamReason string
-
-const (
-	reasonDirectOnly    streamReason = "direct-only"
-	reasonDirectFirst   streamReason = "direct-first"
-	reasonRelayFallback streamReason = "relay-fallback"
-	reasonRelayOnly     streamReason = "relay-only"
-	reasonNegotiate     streamReason = "negotiate"
-)
-
-// allowLimited is the tag libp2p records when a stream is permitted over a
-// limited connection. Built here so the "mtunnel:" namespace exists in one place
-// rather than at each call site.
-func (r streamReason) allowLimited() string { return "mtunnel:" + string(r) }
-
-// OpenStream opens a tunnel stream to target. It permits opening over a limited
-// (circuit-relay) connection: without this, libp2p refuses to open streams while
-// the connection is relay-only, so traffic would fail whenever hole punching has
-// not yet produced a direct connection - the classic "connected but no data" case.
+// OpenStream opens a data stream to target under cfg.ConnectionMode. Relay streams
+// need WithAllowLimitedConn: without it libp2p refuses streams on a relay-only
+// connection, so traffic silently fails until hole punching completes.
 func OpenStream(ctx context.Context, h host.Host, target peer.ID, cfg Config) (network.Stream, error) {
 	proto := cfg.protocols().Data
 
 	switch cfg.ConnectionMode {
 	case ConnectionRelayOnly:
-		return openStream(ctx, h, target, proto, true, streamOpenTimeout, cfg.Diagnostic, reasonRelayOnly)
+		return openStream(ctx, h, target, proto, streamOpenTimeout, "relay-only")
 	case ConnectionDirectOnly:
-		return openDirectStream(ctx, h, target, proto, streamOpenTimeout, cfg.Diagnostic, reasonDirectOnly)
+		return openDirectStream(ctx, h, target, proto, streamOpenTimeout, cfg.Diagnostic)
 	case ConnectionDirectFirst:
 		timeout := cfg.DirectDialTimeout
 		if timeout <= 0 {
 			timeout = 15 * time.Second
 		}
-		stream, err := openDirectStream(ctx, h, target, proto, timeout, cfg.Diagnostic, reasonDirectFirst)
+		stream, err := openDirectStream(ctx, h, target, proto, timeout, cfg.Diagnostic)
 		if err == nil {
 			return stream, nil
 		}
@@ -62,17 +38,31 @@ func OpenStream(ctx context.Context, h host.Host, target peer.ID, cfg Config) (n
 			return nil, ctx.Err()
 		}
 		log.Printf("relay fallback used for peer %s after direct attempt failed: %v", target, err)
-		return openStream(ctx, h, target, proto, true, streamOpenTimeout, cfg.Diagnostic, reasonRelayFallback)
+		return openStream(ctx, h, target, proto, streamOpenTimeout, "relay-fallback")
 	default:
 		return nil, fmt.Errorf("unsupported connection mode %q", cfg.ConnectionMode)
 	}
 }
 
-func openDirectStream(ctx context.Context, h host.Host, target peer.ID, proto protocol.ID, timeout time.Duration, diagnostic bool, reason streamReason) (network.Stream, error) {
+// OpenSignalStream always allows a limited connection: signalling precedes hole punching.
+func OpenSignalStream(ctx context.Context, h host.Host, target peer.ID, proto protocol.ID) (network.Stream, error) {
+	stream, err := openStream(ctx, h, target, proto, streamOpenTimeout, "signal")
+	if err != nil {
+		return nil, fmt.Errorf("open %s stream to %s: %w", proto, target, err)
+	}
+	return stream, nil
+}
+
+// OpenControlStream never dials: a redial could resurrect a peer the host just disconnected.
+func OpenControlStream(ctx context.Context, h host.Host, target peer.ID, proto protocol.ID) (network.Stream, error) {
+	return OpenSignalStream(network.WithNoDial(ctx, "mtunnel:control"), h, target, proto)
+}
+
+func openDirectStream(ctx context.Context, h host.Host, target peer.ID, proto protocol.ID, timeout time.Duration, diagnostic bool) (network.Stream, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	stream, firstErr := openStream(waitCtx, h, target, proto, false, timeout, diagnostic, reason)
+	stream, firstErr := openStream(waitCtx, h, target, proto, timeout, "")
 	if firstErr == nil {
 		return stream, nil
 	}
@@ -107,7 +97,7 @@ func openDirectStream(ctx context.Context, h host.Host, target peer.ID, proto pr
 		if remaining <= 0 {
 			return nil, fmt.Errorf("wait for direct connection to %s: %w", target, context.DeadlineExceeded)
 		}
-		return openStream(waitCtx, h, target, proto, false, remaining, diagnostic, reason)
+		return openStream(waitCtx, h, target, proto, remaining, "")
 	}
 }
 
@@ -120,21 +110,21 @@ func hasDirectConnection(h host.Host, target peer.ID) bool {
 	return false
 }
 
-func openStream(ctx context.Context, h host.Host, target peer.ID, proto protocol.ID, allowLimited bool, timeout time.Duration, diagnostic bool, reason streamReason) (network.Stream, error) {
+// libp2p records limitedReason, which tells a requested relay stream from a fallback one.
+func openStream(ctx context.Context, h host.Host, target peer.ID, proto protocol.ID, timeout time.Duration, limitedReason string) (network.Stream, error) {
 	streamCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if allowLimited {
-		streamCtx = network.WithAllowLimitedConn(streamCtx, reason.allowLimited())
+	if limitedReason != "" {
+		streamCtx = network.WithAllowLimitedConn(streamCtx, "mtunnel:"+limitedReason)
 	}
 
 	stream, err := h.NewStream(streamCtx, target, proto)
 	if err != nil {
 		return nil, err
 	}
-	if !allowLimited && stream.Conn().Stat().Limited {
+	if limitedReason == "" && stream.Conn().Stat().Limited {
 		_ = stream.Reset()
 		return nil, fmt.Errorf("direct stream unexpectedly opened on limited connection")
 	}
-	LogStreamPath(StreamOpened, stream, diagnostic)
 	return stream, nil
 }

@@ -7,19 +7,16 @@ import (
 	"os"
 	"sync"
 
-	"mtunnel-libp2p/internal/control"
+	"mtunnel-libp2p/internal/endpoint"
 	"mtunnel-libp2p/internal/p2p"
-	"mtunnel-libp2p/internal/transport"
 
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 )
 
-// RunClient runs the client role: it discovers the host named by token, opens a
-// local listener on localPort, and forwards its traffic to the host over tunnel
-// streams. It returns when ctx is cancelled and shutdown completes. RunClient takes
-// ownership of h and closes it before returning.
-func RunClient(ctx context.Context, h host.Host, emitter *control.Emitter, token string, localPort int, opts Options) error {
+// RunClient takes ownership of h.
+func RunClient(ctx context.Context, h host.Host, emitter *Emitter, token string, localPort int, opts Options) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -28,162 +25,133 @@ func RunClient(ctx context.Context, h host.Host, emitter *control.Emitter, token
 		_ = h.Close()
 		return err
 	}
-
-	t, err := transportFor(decodedToken.Network, opts.P2P.Diagnostic)
+	target := decodedToken.ID
+	ep, err := endpoint.Parse(string(decodedToken.Network))
 	if err != nil {
 		_ = h.Close()
 		return err
 	}
-
-	// Which protocol generation to dial comes from the token, not from a constant
-	// read at each call site. DecodeToken has already refused a version this build
-	// cannot reach, so this cannot fail; resolving it once here is what keeps every
-	// stream this client opens - data and negotiate alike - on the host's generation.
-	protocols, err := p2p.ProtocolsFor(decodedToken.Version)
-	if err != nil {
+	if opts.P2P.Protocols, err = p2p.ProtocolsFor(decodedToken.Version); err != nil {
 		_ = h.Close()
 		return err
 	}
-	opts.P2P.Protocols = protocols
 
-	// The DHT shares the client's lifetime: it is created with ctx and closed during
-	// cleanup, so it stays usable for the whole discovery phase.
 	clientDHT, err := p2p.NewDHT(ctx, h, false, opts.P2P.DHTMode)
 	if err != nil {
 		_ = h.Close()
 		return fmt.Errorf("bootstrap DHT: %w", err)
 	}
-
 	log.Println("Routing table size:", clientDHT.RoutingTable().Size())
 
-	info, err := p2p.FindPeer(ctx, clientDHT, decodedToken.ID)
+	info, err := p2p.FindPeer(ctx, clientDHT, target)
 	if err != nil {
 		p2p.Close(clientDHT, h)
-		return fmt.Errorf("discover peer %s: %w", decodedToken.ID, err)
+		return fmt.Errorf("discover peer %s: %w", target, err)
 	}
 
 	requestShutdown := func(reason string) {
 		log.Printf("Shutdown requested: %s", reason)
 		cancel()
 	}
-	go control.Handle(ctx, os.Stdin, emitter, nil, requestShutdown)
+	go handleControl(ctx, os.Stdin, emitter, nil, requestShutdown)
 
 	if err := p2p.Connect(ctx, h, info, opts.P2P); err != nil {
 		p2p.Close(clientDHT, h)
-		return fmt.Errorf("connect to peer %s: %w", decodedToken.ID, err)
+		return fmt.Errorf("connect to peer %s: %w", target, err)
 	}
 
-	// Build this run's data plane before negotiating, because the client advertises
-	// its credentials in the opening exchange: the WireGuard public key in Hello, the
-	// certificate fingerprint in PunchInfo. Nothing here is persisted, matching the
-	// host's and the libp2p peer identity's.
-	ts, err := newTiers(opts)
+	env, err := newCascadeEnv(opts, ep.Network().Datagram())
 	if err != nil {
 		p2p.Close(clientDHT, h)
 		return err
 	}
-
-	// Negotiate the tunnel tier once per session, immediately after connecting and
-	// before any forwarded connection can open a data stream, then climb the fallback
-	// ladder to whatever will actually carry traffic. In auto mode this is
-	// best-effort and cannot fail the session - the libp2p floor always works - but a
-	// forced -tunnel-mode returns the error instead of being rescued by it. See
-	// negotiateTierClient.
-	//
-	// wg is declared here rather than beside the forwarder because negotiation may
-	// leave a background NAT punch probe running, and shutdown has to wait for it.
-	var wg sync.WaitGroup
-	plane, err := negotiateTierClient(ctx, h, decodedToken.ID, opts, ts, decodedToken.WireGuardPubKey, t.Network(), &wg)
+	s, err := p2p.OpenSignalStream(ctx, h, target, opts.P2P.Protocols.Negotiate)
 	if err != nil {
-		cancel()
+		logTierSelected(floor.id)
 		p2p.Close(clientDHT, h)
-		wg.Wait()
+		return err
+	}
+	p, err := env.negotiateClient(ctx, s, target.String(), decodedToken.WireGuardPubKey)
+	if err != nil {
+		p2p.Close(clientDHT, h)
 		return err
 	}
 
 	if opts.P2P.DHTMode == p2p.DHTCloseAfterConnect {
 		if err := clientDHT.Close(); err != nil {
-			// cancel before waiting: the background punch probe launched above is
-			// still running on ctx, and without this the wait would last until its
-			// own timeouts expire rather than until it notices the abort.
-			cancel()
-			_ = plane.close()
+			_ = p.close()
 			p2p.Close(nil, h)
-			wg.Wait()
 			return fmt.Errorf("close client DHT after connect: %w", err)
 		}
 		clientDHT = nil
 		log.Println("Client DHT closed after discovery and connection")
 	}
-	if opts.P2P.Diagnostic {
-		// The client's tier is resolved for the whole session by the time diagnostics
-		// start, so unlike the host's this reporter is a constant.
-		go p2p.StartDiagnostics(ctx, h, clientDHT, decodedToken.ID, opts.Bandwidth, func() string {
-			return string(plane.selected)
-		})
-	}
 
-	// Shut the client down if the host goes away entirely.
-	watcher := newRemoteDisconnectWatcher(decodedToken.ID, requestShutdown)
-	h.Network().Notify(watcher)
+	h.ConnManager().Protect(target, sessionTag)
+	defer h.ConnManager().Unprotect(target, sessionTag)
 
-	// A tier above the floor brings its own opener; on the floor there is nothing to
-	// substitute and forwarded connections ride libp2p streams exactly as before.
-	var opener transport.Opener = streamOpener{h: h, target: decodedToken.ID, config: opts.P2P}
-	if plane.opener != nil {
-		opener = plane.opener
+	var wg sync.WaitGroup
+	control := newLink(s)
+	gone, stopGone := peerGone(h.Network(), target)
+	wg.Go(func() {
+		if control.run(ctx, gone, reopenControl(h, target, opts.P2P.Protocols.Control)) != linkClosed {
+			log.Printf("Remote peer %s disconnected", target)
+			requestShutdown("remote peer disconnected")
+		}
+	})
+
+	var opener endpoint.Opener = streamOpener{h: h, target: target, config: opts.P2P}
+	if p.link.Opener != nil {
+		opener = p.link.Opener
 	}
-	forwarder, err := t.Listen(ctx, opener, localPort)
+	forwarder, err := ep.Listen(ctx, localPort, opener)
 	if err != nil {
-		h.Network().StopNotify(watcher)
-		cancel() // as above: abort the background probe before waiting on it
-		_ = plane.close()
+		control.bye()
+		stopGone()
+		cancel()
+		_ = p.close()
 		p2p.Close(clientDHT, h)
 		wg.Wait()
 		return fmt.Errorf("listen on local port %d: %w", localPort, err)
 	}
 
 	log.Printf("Listening for local connections on %s", forwarder.Addr)
-	emitter.Emit(control.Output{
-		Action:    control.CONNECTED,
+	emitter.Emit(Output{
+		Action:    CONNECTED,
 		SessionId: h.ID(),
 		Port:      forwarder.Port(),
-		Tier:      plane.selected,
+		Tier:      p.id,
 	})
-
 	wg.Go(forwarder.Serve)
 
 	<-ctx.Done()
 	log.Println("Initiating graceful shutdown...")
-
-	// Stop watching, stop accepting, tear the tier down, then close the libp2p stack,
-	// before waiting for the forwarder to drain.
-	//
-	// The tier teardown sits between the two deliberately. Closing the libp2p stack
-	// unblocks in-flight pipes on the libp2p floor and nothing else; a tier above it
-	// has its own substrate to release, and a pipe still riding that substrate would
-	// keep the wait below going forever. On the floor this step is a no-op, so the
-	// shape stays the same whichever tier won.
-	h.Network().StopNotify(watcher)
+	control.bye()
+	stopGone()
 	_ = forwarder.Close()
-	_ = plane.close()
+	_ = p.close()
 	p2p.Close(clientDHT, h)
 	wg.Wait()
-
 	log.Println("Shutdown completed.")
-
 	return nil
 }
 
-// streamOpener adapts a libp2p host and target peer to transport.Opener, so the
-// TCP and UDP forwarders can open tunnel streams without importing libp2p.
+// A host that never advertised the control protocol is legacy: its link is never reopened.
+func reopenControl(h host.Host, target peer.ID, proto protocol.ID) func(context.Context) (ctrlStream, error) {
+	return func(ctx context.Context) (ctrlStream, error) {
+		if supported, _ := h.Peerstore().SupportsProtocols(target, proto); len(supported) == 0 {
+			return nil, errLegacyPeer
+		}
+		return p2p.OpenControlStream(ctx, h, target, proto)
+	}
+}
+
 type streamOpener struct {
 	h      host.Host
 	target peer.ID
 	config p2p.Config
 }
 
-// OpenStream opens a new tunnel stream to the target host.
-func (o streamOpener) OpenStream(ctx context.Context) (transport.Stream, error) {
+func (o streamOpener) OpenStream(ctx context.Context) (endpoint.Stream, error) {
 	return p2p.OpenStream(ctx, o.h, o.target, o.config)
 }
