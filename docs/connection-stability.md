@@ -40,9 +40,9 @@ socket punched independently by `pion/ice`.
 - Hypothesis 4 changes shape: the tier, not `-transport`, now determines what
   carries the bytes, and the two are independent axes.
 - Hypothesis 2 is untouched — the client DHT lifecycle is the same either way.
-- Hypothesis 5 is untouched and still worth watching; `tunnel_copy_progress` and
-  `tunnel_blocked_write` live in `internal/tcp` and fire identically on every
-  tier.
+- Hypothesis 5 is untouched and still worth watching. The per-direction copy
+  instrumentation has been removed from the binary, so a stalled direction now
+  has to be observed externally (packet capture or OS socket counters).
 
 This makes the tier rows a genuine discriminator rather than another variant: if
 instability persists at the same onset time on WireGuard, hypotheses 1 and 4 are
@@ -67,41 +67,30 @@ without reproducing the failure:
   release its own read loop in time and closed the punched socket to break out.
   This is the one record that changes what happened next: the cascade treats it
   as terminal and goes straight to the libp2p floor rather than trying the next
-  rung on a socket that is already gone. Before this existed, that sequence
-  presented as an unrelated handshake failure on whichever tier was tried next —
-  see "What it caught" in `plan/review/010-cascade-test-bypasses-deadlineconn.md`
-  for the bug this uncovered.
-- `tunnel_nat_punch` (`nat` package): outcome and duration always; candidate
-  types and the selected pair only `if -diagnostic`.
+  rung on a socket that is already gone. Without it, that sequence presented as
+  an unrelated handshake failure on whichever tier was tried next.
+- `tunnel_nat_punch` (`nat` package): outcome (`connected` or `failed`) and
+  duration always; candidate types and the selected pair only with `-diagnostic`.
 
-With `-diagnostic`, stderr additionally contains JSON records suitable for JSONL
-ingestion:
+With `-diagnostic`, stderr switches to JSON at debug level, suitable for JSONL
+ingestion, and additionally contains:
 
 - `test_configuration`: commit SHA, role, network, connection mode, transport,
   DHT mode, tunnel mode, direct/punch-gather/punch/handshake timeouts, punch
   attempts, configured relay and STUN counts, and UTC start time.
-- `tunnel_stream_path`: remote peer, connection ID, limited/direct state,
-  transport, stream multiplexer, security protocol, local/remote multiaddresses,
-  `/p2p-circuit` presence, process uptime, and connection age. It is emitted for
-  every opened and accepted tunnel stream, and once per session for the negotiate
-  stream (`event: negotiate-opened`).
-- `tunnel_tier_negotiated` once per session: both sides' advertised tiers, the
-  forced override if any, and the resolved tier.
-- `tunnel_tier_attempt` once per rung *attempted*, including successes — a
-  superset of the always-on `tunnel_tier_fallback`/`tunnel_tier_selected` pair
-  above, useful for timing rather than triage.
-- `tunnel_diagnostics` every 10 seconds: peers, connections, streams, DHT table
-  size, goroutines, heap use, GC cycles, cumulative/rate bytes, active tunnel
-  tier, active tunnel transport/limited state, and direct/relay connection counts
-  to the target.
-- `tunnel_copy_progress` every 10 seconds per TCP direction: bytes and time since
-  the last successful read/write.
-- `tunnel_blocked_write` when a completed write took at least 250 ms. This is a
-  measurement only; byte-stream semantics and buffer size are unchanged.
+- the candidate detail on `tunnel_nat_punch` described above;
+- verbose WireGuard and ICE logs.
 
-CPU is intentionally not estimated from portable runtime counters. Capture a
-CPU profile or OS process counters alongside a run when CPU correlation is
+The earlier periodic resource, per-stream path, copy-progress, and blocked-write
+records have been removed from the binary. Capture a CPU profile, OS process and
+socket counters, or a packet capture alongside a run when that correlation is
 needed.
+
+Session liveness no longer depends on any single libp2p stream: each session
+keeps a control link that the client reopens on `/mtunnel/control/2.0.0` when
+libp2p migrates the connection (relay → direct), and that carries a `Bye` when
+either side ends the session. A session therefore ends only on `Bye`, an
+operator `DISCONNECT`, shutdown, or the peer having no connection left.
 
 ## Isolated configurations and behavior changes
 
@@ -185,9 +174,8 @@ Do not take the flag's word for it. Per session the log should show:
 
 - `tunnel_tier_selected` naming the expected tier — this one needs no
   `-diagnostic` and is the fastest check.
-- `tunnel_tier_negotiated` with the expected `resolved` tier, on both sides
-  (`-diagnostic` only).
-- `tunnel_nat_punch` with `outcome: success` for any upper-tier row. With
+- The `CONNECTED` control event's `tier` field, on both sides.
+- `tunnel_nat_punch` with `outcome: connected` for any upper-tier row. With
   `-diagnostic`, it also carries the candidate types — a relayed or srflx-only
   pair is worth noting, since it predicts a worse path than a host-candidate
   pair.
@@ -196,17 +184,11 @@ Do not take the flag's word for it. Per session the log should show:
   fail, it took the punched socket with it, so anything below it in the cascade
   never got a real attempt. Treat that as a run to redo, not a data point on the
   tier that was "tried" next.
-- `tunnel_tier_attempt` per rung (`-diagnostic` only). On an `auto` run this is
-  where the cascade's real cost shows up: sum the durations of the failed rungs.
-  If `-punch-attempts` is above 1, `tunnel_punch_retry` shows how many of those
-  attempts were spent on the punch itself before a rung was ever tried.
-- `active_tunnel_tier` in every `tunnel_diagnostics` record, which is the check
-  that matters most — it is the only one that would catch a tier changing, or
-  never having been what the negotiation claimed, mid-session.
-- On an upper tier, **no** `tunnel_stream_path` records with `event: opened` or
-  `accepted`. Only `negotiate-opened` should appear. Their absence is the direct
-  confirmation that the forwarded data left libp2p's stream path; if per-connection
-  records keep appearing, the run is a libp2p row regardless of what was negotiated.
+- On an `auto` run, the cascade's real cost is the sum of the `duration_ms` of
+  its `tunnel_tier_fallback` records. If `-punch-attempts` is above 1,
+  `tunnel_punch_retry` shows how many attempts were spent on the punch itself
+  before a rung was ever tried.
+- A session's tier is fixed once negotiated; it never changes mid-session.
 
 ## Results table
 
@@ -228,13 +210,13 @@ comparable to each other if the data actually stayed on libp2p.
 | tcp + direct-first | libp2p | pending | TCP/Yamux/direct expected | 0 after connect | pending | pending | pending | pending | pending | pending |
 | webrtc + direct-first | libp2p | pending | WebRTC Direct expected | 0 after connect | pending | pending | pending | pending | pending | pending |
 | default + relay-only | libp2p | pending | circuit relay expected | 0 after connect | pending | pending | pending | pending | pending | pending |
-| default + direct-first + close-after-connect | wireguard | pending | punched UDP, no per-conn stream_path expected | 0 after connect | pending | pending | pending | pending | pending | pending |
-| default + direct-first + close-after-connect | quic | pending | punched UDP, no per-conn stream_path expected | 0 after connect | pending | pending | pending | pending | pending | pending |
+| default + direct-first + close-after-connect | wireguard | pending | punched UDP | 0 after connect | pending | pending | pending | pending | pending | pending |
+| default + direct-first + close-after-connect | quic | pending | punched UDP | 0 after connect | pending | pending | pending | pending | pending | pending |
 | default + direct-first + close-after-connect | auto | pending | resolved tier + cascade duration | 0 after connect | pending | pending | pending | pending | pending | pending |
 
 For the three tier rows, also record from `tunnel_nat_punch` whether the punch
 succeeded and on what candidate types, whether `tunnel_punch_retry` fired (and
-on which attempt it recovered), and from `tunnel_tier_attempt` how long the
+on which attempt it recovered), and from `tunnel_tier_fallback` how long the
 cascade spent on rungs that failed. A `wireguard` or `quic` row where the punch
 failed is not a data point about that tier — it is a data point about the
 network, and should be recorded as such rather than left blank. Likewise, a row
@@ -260,10 +242,10 @@ relay remains preferable when fallback is required.
 
 The outer transport recommendation is intentionally still `default`: without
 long-run measurements on the affected ISP/router, selecting QUIC, TCP/Yamux, or
-WebRTC by assertion would not be evidence-based. The diagnostics distinguish
-tunnel queueing from server TPS/GC behavior and reveal whether the instability
-coincides with DHT refresh, connection churn, relay use, transport choice, or a
-stalled copy direction.
+WebRTC by assertion would not be evidence-based. The logs, together with
+external captures, should show whether the instability coincides with DHT
+refresh, connection churn, relay use, or transport choice rather than server
+TPS/GC behavior.
 
 The tunnel-mode recommendation is `auto`, the shipped default — but note what
 that is and is not claiming. It is a design argument: an upper tier removes

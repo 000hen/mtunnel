@@ -50,7 +50,7 @@ Both roles use the same binary. Omitting the `-token` flag starts host mode; pro
 ```
 
 - `-port` is the local listener port. Set `0` to let the OS pick a free port (the program prints the chosen port).
-- `-network` must match the host's setting.
+- The network type comes from the token; `-network` only matters in host mode.
 - Once connected, any TCP or UDP client hitting the local port will tunnel traffic to the host's service.
 
 ### Versions and compatibility
@@ -130,15 +130,11 @@ Every session — with or without `-diagnostic` — logs a `tunnel_tier_selected
 record naming the tier it settled on, and one `tunnel_tier_fallback` warning per
 rung that did not come up (tier, outcome, duration, cause), including a
 `punch-failed` outcome when the NAT punch itself did not land. A punch retry
-(see `-punch-attempts`) logs `tunnel_punch_retry` between attempts. This is
-enough to tell *what* failed without adding `-diagnostic`; add it when you also
-need candidate-level detail.
-
-With `-diagnostic`, each session additionally logs a `tunnel_tier_negotiated`
-record (both sides' advertised tiers and the resolved one), a
-`tunnel_tier_attempt` record per rung attempted (including successes), and
-`tunnel_nat_punch` with per-candidate detail for the punch itself. The
-`CONNECTED` control event carries the winning tier in its `tier` field.
+(see `-punch-attempts`) logs `tunnel_punch_retry` between attempts, and every
+punch logs `tunnel_nat_punch` with its outcome and duration. This is enough to
+tell *what* failed without adding `-diagnostic`; add it when you also need
+candidate-level detail on `tunnel_nat_punch` and the verbose WireGuard/ICE logs.
+The `CONNECTED` control event carries the winning tier in its `tier` field.
 
 A rung's teardown normally hands the punched socket on to the next one intact.
 When it cannot release its own read loop in time, it closes that socket instead
@@ -169,9 +165,9 @@ Useful controlled-test flags:
 - `-direct-timeout 15s`
 - `-relays <multiaddr>,<multiaddr>` selects a small dedicated server relay set;
   without it the server bounds fallback candidates to three bootstrap peers.
-- `-diagnostic` emits JSON structured logs to stderr every 10 seconds, plus one
-  path record for every opened or accepted tunnel stream, and the tier and punch
-  records described above.
+- `-diagnostic` switches stderr to JSON structured logs at debug level: a
+  `test_configuration` record, candidate detail on `tunnel_nat_punch`, and the
+  verbose WireGuard and ICE logs, alongside the records described above.
 
 The recommended production baseline is `auto` tunnel mode, `direct-first`,
 `default` transport, and `close-after-connect`. Use `direct-only` when a relayed
@@ -186,20 +182,26 @@ Host mode reads JSON messages from stdin and writes JSON status events to stdout
 - `{"action":"LIST"}` returns the currently connected peer IDs.
 - `{"action":"DISCONNECT","session_id":"<peer-id>"}` terminates a specific peer connection.
 
-Each event includes the action name plus auxiliary fields such as `token`, `addr`, `port`, or `error` depending on context.
+- `{"action":"SHUTDOWN"}` stops the host gracefully.
+
+Each event includes the action name plus auxiliary fields such as `token`, `addr`, `port`, `tier`, or `error` depending on context.
+
+A session also keeps a libp2p control link to its peer for its whole lifetime. Disconnecting a peer, or shutting down either side, sends a `Bye` over it so the other end stops promptly; if libp2p moves the session from a relay to a direct connection, the client reopens the link on `/mtunnel/control/2.0.0` and the session carries on.
 
 ## Development
 
 - Use `go fmt ./...`, `go vet ./...`, and `go test ./...` before submitting changes.
-- The tier packages test without any real network: `internal/wireguard` runs two
-  real devices over an in-memory bind, and `internal/tunnel`'s cascade tests run
-  the real fallback ladder over a loopback socket pair with only the NAT punch
+- The carriers test without any real network: `internal/carrier` runs two real
+  WireGuard devices over an in-memory bind, and `internal/tunnel`'s cascade tests
+  run the real fallback ladder over a loopback socket pair with only the NAT punch
   substituted. Run them with `-race`, since most of that code is concurrent.
-- Tiers sit behind one interface in `internal/tier`. Adding one is a file
-  implementing `tier.Tier`, an entry in that package's `implementations` table
-  pairing it with its per-run credential, and a constant in `internal/negotiate`'s
-  cascade. The orchestration in `internal/tunnel` does not change, and startup
-  panics if those three ever disagree.
+- Golden tests pin every wire format (token, negotiate and control frames,
+  flowmux, QUIC fragments, UDP framing). A change that breaks one breaks
+  compatibility between builds.
+- Carriers sit behind one interface in `internal/carrier`: adding one is a file
+  implementing `carrier.Carrier` plus an entry in `carrier.All`, whose order is
+  the cascade order. Forwarded networks work the same way in `internal/endpoint`:
+  a file implementing `endpoint.Endpoint` plus an entry in its `endpoints` map.
 - Control events use stdout. Diagnostic JSON logs use stderr so test runs can
   capture them independently.
 

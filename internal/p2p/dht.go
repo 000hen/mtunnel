@@ -14,17 +14,11 @@ import (
 )
 
 const (
-	// DHT peer discovery retry settings. A host's address record may take a while
-	// to propagate, so the client retries the lookup before giving up.
 	dhtLookupTimeout     = 30 * time.Second
 	dhtLookupRetryDelay  = 5 * time.Second
 	dhtLookupMaxAttempts = 6
 )
 
-// NewDHT creates and bootstraps a Kademlia DHT for h. asServer selects
-// ModeAutoServer (host role) over ModeClient (client role). It also kicks off
-// connections to the default bootstrap peers, logging but not failing on
-// individual connection errors.
 func NewDHT(ctx context.Context, h host.Host, asServer bool, clientMode DHTMode) (*dht.IpfsDHT, error) {
 	mode := dht.ModeClient
 	if asServer {
@@ -73,9 +67,7 @@ func connectToBootstrapPeers(ctx context.Context, h host.Host) error {
 	return nil
 }
 
-// FindPeer looks up a peer's addresses in the DHT. The host's record may not have
-// propagated yet when the client starts, so the lookup is retried with a bounded
-// per-attempt timeout instead of failing fatally on the first miss.
+// FindPeer retries because the host's record may not have propagated yet.
 func FindPeer(ctx context.Context, dhtInstance *dht.IpfsDHT, peerID peer.ID) (peer.AddrInfo, error) {
 	var lastErr error
 
