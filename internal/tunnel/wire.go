@@ -1,7 +1,6 @@
 package tunnel
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -16,12 +15,13 @@ import (
 // The negotiate stream speaks a hand-written binary codec, not gob: a 4-byte big-endian length, then
 // a payload starting with wireVersion. wire_golden_test.go pins its bytes.
 const (
-	maxFrameSize    = 256 << 10
-	wireVersion     = 1
-	maxTierLen      = 32
-	maxICEFieldLen  = 256
-	maxCandidateLen = 4096
-	maxCandidates   = 64
+	maxFrameSize     = 256 << 10
+	wireVersion      = 1
+	maxTierLen       = 32
+	maxCredentialLen = 64
+	maxICEFieldLen   = 256
+	maxCandidateLen  = 4096
+	maxCandidates    = 64
 )
 
 var (
@@ -29,29 +29,21 @@ var (
 	errInvalidMessage = errors.New("invalid negotiate message")
 )
 
-var cascadeOrder = func() []carrier.ID {
-	var ids []carrier.ID
-	for _, c := range carrier.All(carrier.Identity{}, carrier.Config{}) {
-		ids = append(ids, c.ID())
-	}
-	return append(ids, carrier.Libp2p)
-}()
+var cascadeOrder = append(carrier.IDs(), carrier.Libp2p)
 
+// Hello's Credentials are trusted because this stream is Noise-authenticated to the peer the
+// token names; each rides beside its tier on the wire, so only advertised tiers carry one.
 type Hello struct {
-	SupportedTiers  []carrier.ID
-	WireGuardPubKey [32]byte
+	SupportedTiers []carrier.ID
+	Credentials    map[carrier.ID][]byte
 	// RequiredTier forbids falling back to the floor when set.
-	RequiredTier carrier.ID
-	// PunchProbe is always sent false; the byte stays for older peers.
-	PunchProbe    bool
+	RequiredTier  carrier.ID
 	PunchAttempts uint8
 }
 
-// PunchInfo carries the QUIC fingerprint: pinning to it is sound because this stream is Noise-authenticated.
 type PunchInfo struct {
-	ICEUfrag, ICEPwd    string
-	ICECandidates       []string
-	QUICCertFingerprint []byte
+	ICEUfrag, ICEPwd string
+	ICECandidates    []string
 }
 
 type PunchOutcome struct {
@@ -245,10 +237,9 @@ func (h Hello) encode(w *writer) {
 	w.byte(byte(len(h.SupportedTiers)))
 	for _, t := range h.SupportedTiers {
 		w.string(string(t), maxTierLen)
+		w.string(string(h.Credentials[t]), maxCredentialLen)
 	}
-	w.b = append(w.b, h.WireGuardPubKey[:]...)
 	w.string(string(h.RequiredTier), maxTierLen)
-	w.bool(h.PunchProbe)
 	w.byte(h.PunchAttempts)
 }
 
@@ -260,11 +251,16 @@ func (h *Hello) decode(r *reader) {
 	}
 	h.SupportedTiers = make([]carrier.ID, n)
 	for i := range h.SupportedTiers {
-		h.SupportedTiers[i] = carrier.ID(r.string(maxTierLen))
+		t := carrier.ID(r.string(maxTierLen))
+		h.SupportedTiers[i] = t
+		if credential := r.string(maxCredentialLen); credential != "" {
+			if h.Credentials == nil {
+				h.Credentials = map[carrier.ID][]byte{}
+			}
+			h.Credentials[t] = []byte(credential)
+		}
 	}
-	copy(h.WireGuardPubKey[:], r.bytes(len(h.WireGuardPubKey)))
 	h.RequiredTier = carrier.ID(r.string(maxTierLen))
-	h.PunchProbe = r.bool()
 	h.PunchAttempts = r.byte()
 }
 
@@ -273,18 +269,12 @@ func (p PunchInfo) encode(w *writer) {
 		w.fail("too many ICE candidates: %d", len(p.ICECandidates))
 		return
 	}
-	if n := len(p.QUICCertFingerprint); n != 0 && n != 32 {
-		w.fail("invalid QUIC certificate fingerprint length: %d", n)
-		return
-	}
 	w.string(p.ICEUfrag, maxICEFieldLen)
 	w.string(p.ICEPwd, maxICEFieldLen)
 	w.byte(byte(len(p.ICECandidates)))
 	for _, c := range p.ICECandidates {
 		w.string(c, maxCandidateLen)
 	}
-	w.byte(byte(len(p.QUICCertFingerprint)))
-	w.b = append(w.b, p.QUICCertFingerprint...)
 }
 
 func (p *PunchInfo) decode(r *reader) {
@@ -298,11 +288,6 @@ func (p *PunchInfo) decode(r *reader) {
 	p.ICECandidates = make([]string, n)
 	for i := range p.ICECandidates {
 		p.ICECandidates[i] = r.string(maxCandidateLen)
-	}
-	if n := r.byte(); n != 0 && n != 32 {
-		r.fail("invalid QUIC certificate fingerprint length: %d", n)
-	} else if n == 32 {
-		p.QUICCertFingerprint = bytes.Clone(r.bytes(32))
 	}
 }
 
@@ -319,7 +304,8 @@ func (a *Attempt) decode(r *reader) {
 	a.Commit = r.bool()
 }
 
-// control frames are sent only after negotiation has finished, so an older peer never reads one.
+// control frames are sent only after negotiation has finished: Bye's frame is byte-identical to
+// PunchOutcome{OK: true}, so a peer still negotiating would read it as a landed punch.
 type control struct {
 	kind byte
 }

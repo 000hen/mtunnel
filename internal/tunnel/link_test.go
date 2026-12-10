@@ -110,35 +110,6 @@ func TestLinkEndsWhenPeerGone(t *testing.T) {
 	waitReason(t, done, linkGone)
 }
 
-func TestLinkLegacyPeerNeverReopens(t *testing.T) {
-	t.Parallel()
-	local, remote := streamPair(t)
-	l := newLink(local)
-
-	calls := make(chan struct{}, 8)
-	gone := make(chan struct{})
-	done := runLink(l, gone, func(context.Context) (ctrlStream, error) {
-		calls <- struct{}{}
-		return nil, errLegacyPeer
-	})
-	_ = remote.Close()
-
-	select {
-	case <-calls:
-	case <-time.After(linkTestTimeout):
-		t.Fatal("link never checked whether the peer can reopen")
-	}
-	select {
-	case <-calls:
-		t.Fatal("link retried a legacy peer")
-	case r := <-done:
-		t.Fatalf("legacy link ended with %q before the peer was gone", r)
-	case <-time.After(2 * reopenInterval):
-	}
-	close(gone)
-	waitReason(t, done, linkGone)
-}
-
 func TestLinkCloseSendsBye(t *testing.T) {
 	t.Parallel()
 	local, remote := streamPair(t)
@@ -221,7 +192,7 @@ func TestControlLinkSurvivesConnectionMigration(t *testing.T) {
 		t.Fatalf("endpoint: %v", err)
 	}
 	sessions := NewSessionManager(hostH.Network(), NewEmitter(io.Discard))
-	setSessionHandlers(ctx, hostH, testEnv(t, floorOnly, false), sessions, ep, 0)
+	setSessionHandlers(ctx, hostH, testEnv(t, floorOnly), sessions, ep, 0)
 	t.Cleanup(sessions.Shutdown)
 
 	target := hostH.ID()
@@ -229,7 +200,7 @@ func TestControlLinkSurvivesConnectionMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open negotiate stream: %v", err)
 	}
-	p, err := testEnv(t, floorOnly, false).negotiateClient(ctx, s, target.String(), [32]byte{})
+	p, err := testEnv(t, floorOnly).negotiateClient(ctx, s, target.String())
 	if err != nil || p.id != floor.id {
 		t.Fatalf("negotiate = %q, %v; want the floor", p.id, err)
 	}

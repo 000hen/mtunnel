@@ -263,11 +263,12 @@ func TestDecodeRejectsMalformedPayloads(t *testing.T) {
 		// The counts are checked before allocating, so tiny inputs stay tiny.
 		{name: "hello huge tier count", data: []byte{wireVersion, 0xFF}, into: &Hello{}},
 		{name: "hello oversized tier name", data: []byte{wireVersion, 1, 0xFF, 0xFF}, into: &Hello{}},
+		{name: "hello oversized credential", data: []byte{wireVersion, 1, 0, 1, 'q', 0xFF, 0xFF}, into: &Hello{}},
 		{name: "hello trailing bytes", data: append(validHello, 0x01), into: &Hello{}},
-		{name: "hello invalid probe", data: append(validHello[:len(validHello)-2:len(validHello)-2], 2, 0), into: &Hello{}},
+		{name: "hello truncated", data: validHello[:len(validHello)-1], into: &Hello{}},
 		{name: "punch info huge candidate count", data: []byte{wireVersion, 0, 0, 0, 0, 0xFF}, into: &PunchInfo{}},
 		{name: "punch info oversized candidate", data: []byte{wireVersion, 0, 0, 0, 0, 1, 0xFF, 0xFF}, into: &PunchInfo{}},
-		{name: "punch info invalid fingerprint length", data: []byte{wireVersion, 0, 0, 0, 0, 0, 1, 0}, into: &PunchInfo{}},
+		{name: "punch info trailing bytes", data: []byte{wireVersion, 0, 0, 0, 0, 0, 1, 0}, into: &PunchInfo{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -295,12 +296,15 @@ func TestCodecRoundTrip(t *testing.T) {
 	t.Parallel()
 
 	for _, want := range []message{
-		Hello{SupportedTiers: []carrier.ID{carrier.WireGuard, carrier.Libp2p}, WireGuardPubKey: [32]byte{1, 2, 3, 30: 0xFF}, PunchProbe: true},
+		Hello{
+			SupportedTiers: []carrier.ID{carrier.WireGuard, carrier.QUIC, carrier.Libp2p},
+			Credentials:    map[carrier.ID][]byte{carrier.WireGuard: {1, 2, 3, 30: 0xFF}, carrier.QUIC: {0xDE, 0xAD}},
+			PunchAttempts:  3,
+		},
 		PunchInfo{
-			ICEUfrag:            "ufrag",
-			ICEPwd:              "password",
-			ICECandidates:       []string{"candidate:1 1 udp ...", "candidate:2 1 udp ..."},
-			QUICCertFingerprint: append([]byte{0xDE, 0xAD, 0xBE, 0xEF}, make([]byte, 28)...),
+			ICEUfrag:      "ufrag",
+			ICEPwd:        "password",
+			ICECandidates: []string{"candidate:1 1 udp ...", "candidate:2 1 udp ..."},
 		},
 	} {
 		payload, err := encodePayload(want)
@@ -323,10 +327,10 @@ func TestExchangeBothPhases(t *testing.T) {
 	t.Parallel()
 	aConn, bConn := connPair(t)
 
-	aHello := Hello{SupportedTiers: []carrier.ID{carrier.WireGuard, carrier.Libp2p}, WireGuardPubKey: [32]byte{0xAA}}
-	bHello := Hello{SupportedTiers: []carrier.ID{carrier.WireGuard, carrier.QUIC, carrier.Libp2p}, WireGuardPubKey: [32]byte{0xBB}}
+	aHello := Hello{SupportedTiers: []carrier.ID{carrier.WireGuard, carrier.Libp2p}, Credentials: map[carrier.ID][]byte{carrier.WireGuard: {0xAA}}}
+	bHello := Hello{SupportedTiers: []carrier.ID{carrier.WireGuard, carrier.QUIC, carrier.Libp2p}, Credentials: map[carrier.ID][]byte{carrier.WireGuard: {0xBB}}}
 	aInfo := PunchInfo{ICEUfrag: "aaaa", ICEPwd: "apwd", ICECandidates: []string{"a-cand"}}
-	bInfo := PunchInfo{ICEUfrag: "bbbb", ICEPwd: "bpwd", ICECandidates: []string{"b-cand"}, QUICCertFingerprint: append([]byte{0x01, 0x02}, make([]byte, 30)...)}
+	bInfo := PunchInfo{ICEUfrag: "bbbb", ICEPwd: "bpwd", ICECandidates: []string{"b-cand"}}
 
 	type outcome struct {
 		tier      carrier.ID

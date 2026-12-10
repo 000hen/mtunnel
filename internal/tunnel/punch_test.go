@@ -1,9 +1,11 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"reflect"
 	"slices"
@@ -16,21 +18,18 @@ import (
 	"mtunnel-libp2p/internal/p2p"
 )
 
-func testEnv(t *testing.T, opts Options, datagram bool) cascadeEnv {
+func testEnv(t *testing.T, opts Options) cascadeEnv {
 	t.Helper()
-	env, err := newCascadeEnv(opts, datagram)
+	env, err := newCascadeEnv(opts)
 	if err != nil {
 		t.Fatalf("build cascade env: %v", err)
 	}
 	return env
 }
 
-// testHello overrides the generated key so tests can check which key travelled.
-func testHello(t *testing.T, wgKey [32]byte, mode p2p.TunnelMode) Hello {
+func testHello(t *testing.T, mode p2p.TunnelMode) Hello {
 	t.Helper()
-	hello := testEnv(t, Options{P2P: p2p.Config{TunnelMode: mode}}, false).hello()
-	hello.WireGuardPubKey = wgKey
-	return hello
+	return testEnv(t, Options{P2P: p2p.Config{TunnelMode: mode}}).hello()
 }
 
 // connPair returns the two ends of a loopback TCP connection, closed automatically
@@ -83,7 +82,7 @@ func TestExchangeHelloTimesOutOnSilentPeer(t *testing.T) {
 	go func() { _, _ = io.Copy(io.Discard, peer) }()
 
 	start := time.Now()
-	_, _, err := exchangeHello(context.Background(), NewExchange(conn), testHello(t, [32]byte{}, p2p.TunnelAuto), 50*time.Millisecond)
+	_, _, err := exchangeHello(context.Background(), NewExchange(conn), testHello(t, p2p.TunnelAuto), 50*time.Millisecond)
 	elapsed := time.Since(start)
 
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -116,7 +115,7 @@ func TestPunchInfoConversionRoundTrip(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got := fromPunchInfo(toPunchInfo(tt.in, [32]byte{}))
+			got := fromPunchInfo(toPunchInfo(tt.in))
 			if !reflect.DeepEqual(got, tt.in) {
 				t.Fatalf("round trip returned %+v, want %+v", got, tt.in)
 			}
@@ -428,7 +427,6 @@ func TestExchangeHelloResolvesTier(t *testing.T) {
 		{name: "incompatible forcing", clientMode: p2p.TunnelWireGuard, hostMode: p2p.TunnelLibp2p, wantErr: true},
 	}
 
-	hostKey := [32]byte{0xAB, 31: 0xCD}
 	type outcome struct {
 		tier carrier.ID
 		peer Hello
@@ -450,8 +448,9 @@ func TestExchangeHelloResolvesTier(t *testing.T) {
 
 			// Start both sides before awaiting either: neither completes until its
 			// counterpart has sent.
-			clientOut := run(clientConn, testHello(t, [32]byte{}, tt.clientMode))
-			hostOut := run(hostConn, testHello(t, hostKey, tt.hostMode))
+			clientHello, hostHello := testHello(t, tt.clientMode), testHello(t, tt.hostMode)
+			clientOut := run(clientConn, clientHello)
+			hostOut := run(hostConn, hostHello)
 			client := <-clientOut
 			host := <-hostOut
 
@@ -467,11 +466,11 @@ func TestExchangeHelloResolvesTier(t *testing.T) {
 			if client.tier != tt.want || host.tier != tt.want {
 				t.Fatalf("resolved tiers = client %q / host %q, want %q on both", client.tier, host.tier, tt.want)
 			}
-			if client.peer.WireGuardPubKey != hostKey {
-				t.Errorf("client saw host key %x, want %x", client.peer.WireGuardPubKey, hostKey)
+			if !maps.EqualFunc(client.peer.Credentials, hostHello.Credentials, bytes.Equal) {
+				t.Errorf("client saw host credentials %x, want %x", client.peer.Credentials, hostHello.Credentials)
 			}
-			if host.peer.WireGuardPubKey != [32]byte{} {
-				t.Errorf("host saw client key %x, want the zero key", host.peer.WireGuardPubKey)
+			if !maps.EqualFunc(host.peer.Credentials, clientHello.Credentials, bytes.Equal) {
+				t.Errorf("host saw client credentials %x, want %x", host.peer.Credentials, clientHello.Credentials)
 			}
 		})
 	}
@@ -499,7 +498,7 @@ func TestSupportedTiers(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got := testEnv(t, Options{P2P: p2p.Config{TunnelMode: tt.mode}}, false).hello().SupportedTiers
+			got := testEnv(t, Options{P2P: p2p.Config{TunnelMode: tt.mode}}).hello().SupportedTiers
 			if !slices.Equal(got, tt.want) {
 				t.Errorf("hello(%q).SupportedTiers = %v, want %v", tt.mode, got, tt.want)
 			}

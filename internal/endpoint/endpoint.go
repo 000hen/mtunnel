@@ -1,28 +1,13 @@
-// Package endpoint carries a local TCP or UDP service over tunnel streams, using only the stdlib.
+// Package endpoint carries a local TCP or UDP service over virtual connections, using only the stdlib.
 package endpoint
 
 import (
 	"context"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"time"
 )
-
-// Stream is satisfied structurally by libp2p's network.Stream.
-type Stream interface {
-	io.ReadWriteCloser
-	Reset() error
-}
-
-type Opener interface {
-	OpenStream(ctx context.Context) (Stream, error)
-}
-
-type Acceptor interface {
-	AcceptStream(ctx context.Context) (Stream, error)
-}
 
 // Network travels in the gob token: it must stay a plain string kind with no marshal methods.
 type Network string
@@ -32,13 +17,15 @@ const (
 	UDP Network = "udp"
 )
 
-func (n Network) Datagram() bool { return n == UDP }
+// Dialer opens a virtual connection to the host's service. A UDP one keeps message
+// boundaries: each Write is one datagram, each Read returns one.
+type Dialer func(ctx context.Context) (net.Conn, error)
 
-// Listen is the client's local side; Serve is the host's, piping s to localhost:port.
+// Listen is the client's local side; Serve is the host's, piping a virtual conn to localhost:port.
 type Endpoint interface {
 	Network() Network
-	Listen(ctx context.Context, port int, open Opener) (*Listener, error)
-	Serve(ctx context.Context, s Stream, port int)
+	Listen(ctx context.Context, port int, dial Dialer) (*Listener, error)
+	Serve(ctx context.Context, conn net.Conn, port int)
 }
 
 var endpoints = map[Network]Endpoint{TCP: tcpEndpoint{}, UDP: udpEndpoint{}}
@@ -70,34 +57,30 @@ func (l *Listener) Port() int {
 	}
 }
 
-const localDialTimeout = 10 * time.Second
+const (
+	localDialTimeout = 10 * time.Second
+	// A virtual dial waits out a pipe outage; past this the session is not coming back for it.
+	virtualDialTimeout = 30 * time.Second
+)
 
-func dialLocal(ctx context.Context, network Network, s Stream, port int, pipe func(Stream, net.Conn)) {
-	defer s.Close()
+func dialVirtual(ctx context.Context, dial Dialer) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, virtualDialTimeout)
+	defer cancel()
+	return dial(ctx)
+}
+
+func dialLocal(ctx context.Context, network string, virtual net.Conn, port int, pipe func(virtual, local net.Conn)) {
+	defer virtual.Close()
 
 	addr := fmt.Sprintf("localhost:%d", port)
 	dialer := net.Dialer{Timeout: localDialTimeout}
-	conn, err := dialer.DialContext(ctx, string(network), addr)
+	conn, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		log.Printf("Failed to connect to local service on %s: %v", addr, err)
 		return
 	}
 	defer conn.Close()
 
-	log.Printf("Connected to local service on %s", addr)
-	pipe(s, conn)
-}
-
-// ConnStream adapts a net.Conn to Stream; with no separate abort, Reset closes.
-type ConnStream struct {
-	net.Conn
-}
-
-func (c ConnStream) Reset() error { return c.Conn.Close() }
-
-func (c ConnStream) CloseWrite() error {
-	if conn, ok := c.Conn.(interface{ CloseWrite() error }); ok {
-		return conn.CloseWrite()
-	}
-	return c.Conn.Close()
+	log.Printf("Connected to local service on %s for %s", addr, virtual.RemoteAddr())
+	pipe(virtual, conn)
 }

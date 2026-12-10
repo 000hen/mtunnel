@@ -45,14 +45,6 @@ func TestParse(t *testing.T) {
 	}
 }
 
-func TestNetworkDatagram(t *testing.T) {
-	t.Parallel()
-
-	if !UDP.Datagram() || TCP.Datagram() || Network("").Datagram() {
-		t.Error("only UDP may report as a datagram network")
-	}
-}
-
 func TestListenerPortResolvesZero(t *testing.T) {
 	t.Parallel()
 
@@ -89,25 +81,17 @@ func TestServeDialsLocalService(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				ep.Serve(t.Context(), ConnStream{Conn: tunnelEnd}, port)
+				ep.Serve(t.Context(), tunnelEnd, port)
 			}()
 
+			// net.Pipe matches each Write to a Read, so it keeps datagram boundaries as a
+			// virtual UDP conn does.
 			payload := []byte("ping")
-			if network == UDP {
-				err = writeDatagram(appEnd, payload)
-			} else {
-				_, err = appEnd.Write(payload)
-			}
-			if err != nil {
+			if _, err := appEnd.Write(payload); err != nil {
 				t.Fatalf("write: %v", err)
 			}
 			got := make([]byte, maxDatagramSize)
-			var n int
-			if network == UDP {
-				n, err = readDatagram(appEnd, got)
-			} else {
-				n, err = io.ReadFull(appEnd, got[:len(payload)])
-			}
+			n, err := io.ReadAtLeast(appEnd, got, len(payload))
 			if err != nil || string(got[:n]) != "ping" {
 				t.Fatalf("echo = %q, %v", got[:n], err)
 			}

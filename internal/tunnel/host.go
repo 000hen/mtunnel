@@ -12,7 +12,6 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
-	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 // RunHost takes ownership of h.
@@ -38,34 +37,19 @@ func RunHost(ctx context.Context, h host.Host, emitter *Emitter, ep endpoint.End
 	}
 	p2p.LogAddrs(h)
 
-	env, err := newCascadeEnv(opts, ep.Network().Datagram())
+	env, err := newCascadeEnv(opts)
 	if err != nil {
 		p2p.Close(idht, h)
 		return err
 	}
-	encodedToken, err := p2p.Token{
-		Network:         ep.Network(),
-		ID:              h.ID(),
-		WireGuardPubKey: env.ident.WireGuardPublic,
-	}.Encode()
+	encodedToken, err := p2p.Token{Network: ep.Network(), ID: h.ID()}.Encode()
 	if err != nil {
 		p2p.Close(idht, h)
 		return err
 	}
 	sessions := NewSessionManager(h.Network(), emitter)
 
-	// Register before announcing the token; a forced tier leaves the floor unregistered so fallback fails loudly.
-	if _, forced := forcedTier(opts.P2P.TunnelMode); !forced {
-		h.SetStreamHandler(p2p.ProtocolID, func(s network.Stream) {
-			remote := s.Conn().RemotePeer()
-			if !sessions.BeginStream(remote, s.Conn()) {
-				_ = s.Reset()
-				return
-			}
-			defer sessions.EndStream(remote)
-			handleHostStream(ctx, ep, s, remote, forwardPort)
-		})
-	}
+	// Handlers exist before the token does, so no client can arrive to find none.
 	setSessionHandlers(ctx, h, env, sessions, ep, forwardPort)
 
 	announceToken(emitter, encodedToken)
@@ -77,7 +61,7 @@ func RunHost(ctx context.Context, h host.Host, emitter *Emitter, ep endpoint.End
 
 	<-ctx.Done()
 	log.Println("Initiating graceful shutdown...")
-	h.RemoveStreamHandler(p2p.ProtocolID)
+	h.RemoveStreamHandler(p2p.DataProtocolID)
 	h.RemoveStreamHandler(p2p.NegotiateProtocolID)
 	h.RemoveStreamHandler(p2p.ControlProtocolID)
 	sessions.Shutdown()
@@ -87,7 +71,13 @@ func RunHost(ctx context.Context, h host.Host, emitter *Emitter, ep endpoint.End
 	return nil
 }
 
+// A forced tier leaves the floor's data protocol unregistered, so a fallback fails loudly.
 func setSessionHandlers(ctx context.Context, h host.Host, env cascadeEnv, sessions *SessionManager, ep endpoint.Endpoint, port int) {
+	if _, forced := forcedTier(env.opts.P2P.TunnelMode); !forced {
+		h.SetStreamHandler(p2p.DataProtocolID, func(s network.Stream) {
+			sessions.adoptData(s.Conn().RemotePeer(), s)
+		})
+	}
 	h.SetStreamHandler(p2p.NegotiateProtocolID, func(s network.Stream) {
 		remote := s.Conn().RemotePeer()
 		if !sessions.beginNegotiation(remote) {
@@ -113,12 +103,6 @@ func setSessionHandlers(ctx context.Context, h host.Host, env cascadeEnv, sessio
 	h.SetStreamHandler(p2p.ControlProtocolID, func(s network.Stream) {
 		sessions.adoptControl(s.Conn().RemotePeer(), s)
 	})
-}
-
-func handleHostStream(ctx context.Context, ep endpoint.Endpoint, s endpoint.Stream, remote peer.ID, port int) {
-	log.Println("New stream opened from:", remote)
-	ep.Serve(ctx, s, port)
-	log.Println("Stream closed for peer:", remote)
 }
 
 func announceToken(emitter *Emitter, encodedToken string) {

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"mtunnel-libp2p/internal/carrier"
-	"mtunnel-libp2p/internal/endpoint"
 	"mtunnel-libp2p/internal/nat"
 	"mtunnel-libp2p/internal/p2p"
 )
@@ -56,35 +55,32 @@ func newPunchAgent(ctx context.Context, cfg nat.Config) (punchAgent, error) {
 	return agent, nil
 }
 
-// Every credential is generated whatever the mode: a withheld one would force the floor needlessly.
 type cascadeEnv struct {
 	opts     Options
-	ident    carrier.Identity
 	carriers []carrier.Carrier
-	datagram bool
 	newAgent punchFactory
 }
 
-func newCascadeEnv(opts Options, datagram bool) (cascadeEnv, error) {
-	ident, err := carrier.NewIdentity()
+func newCascadeEnv(opts Options) (cascadeEnv, error) {
+	carriers, err := carrier.All(carrier.Config{HandshakeTimeout: opts.HandshakeTimeout, Diagnostic: opts.P2P.Diagnostic})
 	if err != nil {
 		return cascadeEnv{}, err
 	}
-	cfg := carrier.Config{HandshakeTimeout: opts.HandshakeTimeout, Diagnostic: opts.P2P.Diagnostic}
-	return cascadeEnv{opts: opts, ident: ident, carriers: carrier.All(ident, cfg), datagram: datagram, newAgent: newPunchAgent}, nil
+	return cascadeEnv{opts: opts, carriers: carriers, newAgent: newPunchAgent}, nil
 }
 
-// The agent owns the substrate the link runs on, so it is released last. Both are zero on the floor.
+// The agent owns the substrate the pipe runs on, so it is released last. Negotiation leaves both
+// zero on the floor; the session then sets pipe to a floor pipe.
 type plane struct {
 	id    carrier.ID
-	link  carrier.Link
+	pipe  carrier.Pipe
 	agent punchAgent
 }
 
 func (p plane) close() error {
 	var errs []error
-	if p.link.Close != nil {
-		errs = append(errs, p.link.Close())
+	if p.pipe != nil {
+		errs = append(errs, p.pipe.Close())
 	}
 	if p.agent != nil {
 		errs = append(errs, p.agent.Close())
@@ -105,31 +101,33 @@ func forcedTier(mode p2p.TunnelMode) (carrier.ID, bool) {
 	}
 }
 
-func (e cascadeEnv) rung(ctx context.Context, id carrier.ID, start rungStart, substrate net.Conn, peer carrier.Peer) (carrier.Link, error) {
+func (e cascadeEnv) rung(ctx context.Context, id carrier.ID, start rungStart, substrate net.Conn, peerHello Hello) (carrier.Pipe, error) {
 	for _, c := range e.carriers {
 		if c.ID() == id {
-			return start(c, ctx, substrate, peer)
+			return start(c, ctx, substrate, peerHello.Credentials[id])
 		}
 	}
-	return carrier.Link{}, fmt.Errorf("%w: %q", errUnsupportedTier, id)
+	return nil, fmt.Errorf("%w: %q", errUnsupportedTier, id)
 }
 
-type rungStart func(carrier.Carrier, context.Context, net.Conn, carrier.Peer) (carrier.Link, error)
+type rungStart func(carrier.Carrier, context.Context, net.Conn, []byte) (carrier.Pipe, error)
 
 func (e cascadeEnv) hello() Hello {
 	mode := e.opts.P2P.TunnelMode
 	required, forced := forcedTier(mode)
 	var tiers []carrier.ID
+	credentials := map[carrier.ID][]byte{}
 	for _, c := range e.carriers {
 		if (forced && c.ID() == required) || (!forced && mode != p2p.TunnelLibp2p) {
 			tiers = append(tiers, c.ID())
+			credentials[c.ID()] = c.Credential()
 		}
 	}
 	return Hello{
-		SupportedTiers:  append(tiers, carrier.Libp2p),
-		WireGuardPubKey: e.ident.WireGuardPublic,
-		RequiredTier:    required,
-		PunchAttempts:   e.punchAttempts(),
+		SupportedTiers: append(tiers, carrier.Libp2p),
+		Credentials:    credentials,
+		RequiredTier:   required,
+		PunchAttempts:  e.punchAttempts(),
 	}
 }
 
@@ -147,7 +145,7 @@ func exchangeHello(ctx context.Context, x *Exchange, local Hello, timeout time.D
 }
 
 // Auto mode falls back to the floor; a forced or required tier fails. s survives as the control link.
-func (e cascadeEnv) negotiateClient(ctx context.Context, s endpoint.Stream, target string, tokenKey [32]byte) (p plane, err error) {
+func (e cascadeEnv) negotiateClient(ctx context.Context, s ctrlStream, target string) (p plane, err error) {
 	p = floor
 	defer func() { logTierSelected(p.id) }()
 
@@ -157,9 +155,6 @@ func (e cascadeEnv) negotiateClient(ctx context.Context, s endpoint.Stream, targ
 	if err != nil {
 		_ = s.Reset()
 		return floor, fmt.Errorf("negotiate tunnel tier with %s: %w", target, err)
-	}
-	if tokenKey != ([32]byte{}) && peerHello.WireGuardPubKey != tokenKey {
-		log.Printf("Host %s advertised a WireGuard key differing from the token's copy; using the negotiated key", target)
 	}
 	cascade, err := RequiredCascade(local, peerHello)
 	if err != nil {
@@ -196,7 +191,6 @@ func (e cascadeEnv) climb(ctx context.Context, x *Exchange, peerHello Hello, cas
 		logFallback(cascade[0], outcomePunchFailed, start, err)
 		return plane{}, err
 	}
-	peer := punched.peer(e.datagram, peerHello)
 
 	var lastErr error
 	for _, id := range cascade {
@@ -209,7 +203,7 @@ func (e cascadeEnv) climb(ctx context.Context, x *Exchange, peerHello Hello, cas
 			_ = punched.agent.Close()
 			return plane{}, err
 		}
-		link, err := e.rung(ctx, id, carrier.Carrier.Dial, punched.conn, peer)
+		pipe, err := e.rung(ctx, id, carrier.Carrier.Dial, punched.conn, peerHello)
 		if err != nil {
 			logFallback(id, outcomeOf(err), start, err)
 			lastErr = err
@@ -220,11 +214,11 @@ func (e cascadeEnv) climb(ctx context.Context, x *Exchange, peerHello Hello, cas
 			continue
 		}
 		if err := askHost(ctx, x, Attempt{Tier: id, Commit: true}); err != nil {
-			_ = link.Close()
+			_ = pipe.Close()
 			_ = punched.agent.Close()
 			return plane{}, fmt.Errorf("%w for %s: %v", errRungCommit, id, err)
 		}
-		return plane{id: id, link: link, agent: punched.agent}, nil
+		return plane{id: id, pipe: pipe, agent: punched.agent}, nil
 	}
 
 	// A host that requires an upper tier left the floor unregistered; never claim it.
@@ -267,7 +261,7 @@ func (e cascadeEnv) negotiateHost(ctx context.Context, x *Exchange, remote strin
 		logFallback(selected, outcomePunchFailed, start, err)
 		return hostFallback(local, peerHello), err
 	}
-	p, err := e.serve(ctx, x, punched, punched.peer(e.datagram, peerHello))
+	p, err := e.serve(ctx, x, punched, peerHello)
 	if err != nil || p.id == carrier.Libp2p {
 		_ = punched.agent.Close()
 	}
@@ -284,7 +278,7 @@ func hostFallback(local, peer Hello) plane {
 	return floor
 }
 
-func (e cascadeEnv) serve(ctx context.Context, x *Exchange, punched punchResult, peer carrier.Peer) (plane, error) {
+func (e cascadeEnv) serve(ctx context.Context, x *Exchange, punched punchResult, peerHello Hello) (plane, error) {
 	attemptCtx, cancel := context.WithTimeout(ctx, negotiateTimeout)
 	a, err := x.ReceiveAttempt(attemptCtx)
 	cancel()
@@ -301,7 +295,7 @@ func (e cascadeEnv) serve(ctx context.Context, x *Exchange, punched punchResult,
 		}
 
 		start := time.Now()
-		link, serveErr := e.rung(ctx, a.Tier, carrier.Carrier.Serve, punched.conn, peer)
+		pipe, serveErr := e.rung(ctx, a.Tier, carrier.Carrier.Serve, punched.conn, peerHello)
 		if serveErr != nil {
 			// Nothing is signalled: the client runs the same rung and finds out itself.
 			logFallback(a.Tier, outcomeOf(serveErr), start, serveErr)
@@ -318,12 +312,12 @@ func (e cascadeEnv) serve(ctx context.Context, x *Exchange, punched punchResult,
 		next, err = x.ReceiveAttempt(ctx)
 		if err == nil && next == (Attempt{Tier: a.Tier, Commit: true}) {
 			if err := sendAttempt(ctx, x, next); err != nil {
-				_ = link.Close()
+				_ = pipe.Close()
 				return plane{}, fmt.Errorf("acknowledge committed tier %q: %w", a.Tier, err)
 			}
-			return plane{id: a.Tier, link: link, agent: punched.agent}, nil
+			return plane{id: a.Tier, pipe: pipe, agent: punched.agent}, nil
 		}
-		closeErr := link.Close()
+		closeErr := pipe.Close()
 		if err == nil && next.Commit {
 			err = fmt.Errorf("commit tier %q for active tier %q", next.Tier, a.Tier)
 		} else if err == nil && errors.Is(closeErr, carrier.ErrSubstrateAbandoned) {
@@ -342,13 +336,8 @@ func sendAttempt(ctx context.Context, x *Exchange, a Attempt) error {
 
 // conn is a view onto agent's sockets, so agent must outlive it.
 type punchResult struct {
-	conn            net.Conn
-	agent           punchAgent
-	peerFingerprint [32]byte
-}
-
-func (r punchResult) peer(datagram bool, peerHello Hello) carrier.Peer {
-	return carrier.Peer{Datagram: datagram, WireGuardKey: peerHello.WireGuardPubKey, QUICFingerprint: r.peerFingerprint}
+	conn  net.Conn
+	agent punchAgent
 }
 
 // errNegotiateStream: a punch failure on the stream itself cannot be retried over it.
@@ -406,7 +395,7 @@ func (e cascadeEnv) punchOnce(ctx context.Context, x *Exchange, controlling bool
 	// Sent even after a gather failure: empty credentials tell the blocked peer to give up now.
 	exchangeCtx, cancel := context.WithTimeout(ctx, punchExchangeTimeout)
 	defer cancel()
-	peerInfo, exchangeErr := swap(exchangeCtx, x, toPunchInfo(local, e.ident.Fingerprint), "punch info")
+	peerInfo, exchangeErr := swap(exchangeCtx, x, toPunchInfo(local), "punch info")
 	switch remote := fromPunchInfo(peerInfo); {
 	case exchangeErr != nil:
 		return r, fmt.Errorf("%w: %w", errNegotiateStream, exchangeErr)
@@ -424,17 +413,11 @@ func (e cascadeEnv) punchOnce(ctx context.Context, x *Exchange, controlling bool
 		return punchResult{}, err
 	}
 	r.agent = agent
-	copy(r.peerFingerprint[:], peerInfo.QUICCertFingerprint)
 	return r, nil
 }
 
-func toPunchInfo(c nat.Credentials, fingerprint [32]byte) PunchInfo {
-	return PunchInfo{
-		ICEUfrag:            c.Ufrag,
-		ICEPwd:              c.Pwd,
-		ICECandidates:       c.Candidates,
-		QUICCertFingerprint: append([]byte(nil), fingerprint[:]...),
-	}
+func toPunchInfo(c nat.Credentials) PunchInfo {
+	return PunchInfo{ICEUfrag: c.Ufrag, ICEPwd: c.Pwd, ICECandidates: c.Candidates}
 }
 
 func fromPunchInfo(info PunchInfo) nat.Credentials {

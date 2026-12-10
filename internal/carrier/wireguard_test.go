@@ -5,10 +5,9 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
-	"io"
 	"net"
-	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -83,24 +82,13 @@ func tunnelPair(t *testing.T) (*wgDevice, *wgDevice) {
 	clientPriv, clientPub := keypair(t)
 	hostSubstrate, clientSubstrate := substratePair(t)
 
-	host, err := newWGDevice(hostSubstrate, wgConfig{
-		PrivateKey:    hostPriv,
-		PeerPublicKey: clientPub,
-		Local:         wgHostAddr,
-		Peer:          wgClientAddr,
-	})
+	host, err := newWGDevice(hostSubstrate, wgConfig{PrivateKey: hostPriv, PeerPublicKey: clientPub})
 	if err != nil {
 		t.Fatalf("build host device: %v", err)
 	}
 	t.Cleanup(func() { _ = host.Close() })
 
-	client, err := newWGDevice(clientSubstrate, wgConfig{
-		PrivateKey:    clientPriv,
-		PeerPublicKey: hostPub,
-		Local:         wgClientAddr,
-		Peer:          wgHostAddr,
-		Initiate:      true,
-	})
+	client, err := newWGDevice(clientSubstrate, wgConfig{PrivateKey: clientPriv, PeerPublicKey: hostPub, Initiate: true})
 	if err != nil {
 		t.Fatalf("build client device: %v", err)
 	}
@@ -109,21 +97,46 @@ func tunnelPair(t *testing.T) (*wgDevice, *wgDevice) {
 	return host, client
 }
 
-// TestTunnelRoundTrip is the tier's end-to-end proof: two devices handshake over a
-// real socket and carry a virtual TCP connection between them, which is exactly the
-// path a forwarded connection takes.
+// ipv4Packet is the smallest packet the device forwards: it routes on the destination and
+// trims to the header's total length, so both have to be real.
+func ipv4Packet(payload []byte) []byte {
+	p := make([]byte, 20+len(payload))
+	p[0] = 0x45
+	binary.BigEndian.PutUint16(p[2:], uint16(len(p)))
+	p[8], p[9] = 64, 17
+	copy(p[12:], []byte{10, 64, 0, 2})
+	copy(p[16:], []byte{10, 64, 0, 1})
+	copy(p[20:], payload)
+	return p
+}
+
+func recvWithin(t *testing.T, p Pipe, timeout time.Duration) []byte {
+	t.Helper()
+	got := make(chan []byte, 1)
+	go func() {
+		packet, err := p.Recv()
+		if err != nil {
+			packet = nil
+		}
+		got <- packet
+	}()
+	select {
+	case packet := <-got:
+		if packet == nil {
+			t.Fatal("Recv failed")
+		}
+		return packet
+	case <-time.After(timeout):
+		t.Fatal("no packet arrived")
+		return nil
+	}
+}
+
+// TestTunnelRoundTrip is the tier's end-to-end proof: two devices handshake over a real
+// socket and carry whole IP packets both ways, which is all a session netstack asks of it.
 func TestTunnelRoundTrip(t *testing.T) {
 	t.Parallel()
 	host, client := tunnelPair(t)
-
-	// Listen before Up on the host side, the same ordering serveWireGuardHost uses:
-	// the client dials the moment its handshake lands, and a listener that does not
-	// exist yet answers with a reset.
-	ln, err := host.ListenTCP(netip.AddrPortFrom(wgHostAddr, wgPort))
-	if err != nil {
-		t.Fatalf("listen on the virtual address: %v", err)
-	}
-	defer ln.Close()
 
 	if err := host.Up(); err != nil {
 		t.Fatalf("host Up: %v", err)
@@ -147,195 +160,53 @@ func TestTunnelRoundTrip(t *testing.T) {
 		t.Errorf("handshake took %v; a 1-RTT exchange this slow means it was retransmitted, not negotiated", elapsed)
 	}
 
-	// Echo one connection, mirroring what the host does with a forwarded service.
-	served := make(chan error, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			served <- err
-			return
+	for _, tc := range []struct {
+		name     string
+		from, to *wgDevice
+		size     int
+	}{
+		{"client to host", client, host, 32},
+		{"host to client", host, client, 32},
+		{"session MTU", client, host, SessionMTU - 20},
+	} {
+		want := ipv4Packet(bytes.Repeat([]byte{'x'}, tc.size))
+		if err := tc.from.Send(want); err != nil {
+			t.Fatalf("%s: send: %v", tc.name, err)
 		}
-		defer c.Close()
-		_, err = io.Copy(c, c)
-		served <- err
-	}()
-
-	c, err := client.DialTCP(ctx, netip.AddrPortFrom(wgHostAddr, wgPort))
-	if err != nil {
-		t.Fatalf("dial through the tunnel: %v", err)
-	}
-	defer c.Close()
-
-	payload := []byte("forwarded through a punched wireguard device")
-	if _, err := c.Write(payload); err != nil {
-		t.Fatalf("write through the tunnel: %v", err)
-	}
-	got := make([]byte, len(payload))
-	if _, err := io.ReadFull(c, got); err != nil {
-		t.Fatalf("read through the tunnel: %v", err)
-	}
-	if string(got) != string(payload) {
-		t.Errorf("round-tripped %q, want %q", got, payload)
-	}
-
-	// Closing the client end ends the echo, which is how the handler learns a
-	// forwarded connection is done.
-	_ = c.Close()
-	select {
-	case err := <-served:
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-			t.Errorf("echo handler: %v", err)
+		if got := recvWithin(t, tc.to, 10*time.Second); !bytes.Equal(got, want) {
+			t.Fatalf("%s: received %d bytes, want the %d-byte packet sent", tc.name, len(got), len(want))
 		}
-	case <-time.After(10 * time.Second):
-		t.Error("echo handler did not finish after the client closed")
 	}
 }
 
-// TestTunnelUDPRoundTrip is the forwarded-UDP path end to end: two devices handshake,
-// each builds its multiplexer over the single virtual UDP conn, and several flows run
-// concurrently without touching each other.
-//
-// It is the UDP counterpart of TestTunnelRoundTrip and covers what that one cannot -
-// the sub-mode where message boundaries are the contract, not a byte stream.
-func TestTunnelUDPRoundTrip(t *testing.T) {
-	t.Parallel()
-	host, client := tunnelPair(t)
-
-	if err := host.Up(); err != nil {
-		t.Fatalf("host Up: %v", err)
-	}
-	if err := client.Up(); err != nil {
-		t.Fatalf("client Up: %v", err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := client.WaitHandshake(ctx, 15*time.Second); err != nil {
-		t.Fatalf("wait for handshake: %v", err)
-	}
-
-	hostMux, err := host.NewUDPMux(wgHostAddr, wgClientAddr, false)
-	if err != nil {
-		t.Fatalf("host UDP mux: %v", err)
-	}
-	defer hostMux.Close()
-
-	clientMux, err := client.NewUDPMux(wgClientAddr, wgHostAddr, true)
-	if err != nil {
-		t.Fatalf("client UDP mux: %v", err)
-	}
-	defer clientMux.Close()
-
-	// Echo every flow the client starts, mirroring what the host does with a forwarded
-	// UDP service.
-	go func() {
-		for {
-			s, err := hostMux.AcceptStream(ctx)
-			if err != nil {
-				return
-			}
-			go func() {
-				defer s.Close()
-				buf := make([]byte, 2048)
-				for {
-					n, err := s.Read(buf)
-					if err != nil {
-						return
-					}
-					if _, err := s.Write(append([]byte("echo:"), buf[:n]...)); err != nil {
-						return
-					}
-				}
-			}()
-		}
-	}()
-
-	const flows = 3
-	streams := make([]io.ReadWriteCloser, flows)
-	for i := range streams {
-		s, err := clientMux.OpenStream(ctx)
-		if err != nil {
-			t.Fatalf("open flow %d: %v", i, err)
-		}
-		defer s.Close()
-		streams[i] = s
-	}
-
-	// Interleave writes across flows before reading any reply, so a mux that merely
-	// preserved order rather than routing by ID could not pass.
-	buf := make([]byte, 2048)
-	for round := range 2 {
-		for i, s := range streams {
-			if _, err := s.Write([]byte{byte('0' + i), byte('a' + round)}); err != nil {
-				t.Fatalf("flow %d write: %v", i, err)
-			}
-		}
-		for i, s := range streams {
-			n, err := s.Read(buf)
-			if err != nil {
-				t.Fatalf("flow %d read: %v", i, err)
-			}
-			want := string([]byte{'e', 'c', 'h', 'o', ':', byte('0' + i), byte('a' + round)})
-			if got := string(buf[:n]); got != want {
-				t.Fatalf("flow %d round %d: got %q, want %q", i, round, got, want)
-			}
-		}
-	}
-
-	// One write is one message: a 1200-byte payload comes back whole, not spliced with
-	// its neighbours or split across reads. internal/endpoint's length framing rides inside
-	// these bytes and would frame the wrong payload otherwise.
-	large := bytes.Repeat([]byte("m"), 1200)
-	if _, err := streams[0].Write(large); err != nil {
-		t.Fatalf("write large: %v", err)
-	}
-	n, err := streams[0].Read(buf)
-	if err != nil {
-		t.Fatalf("read large: %v", err)
-	}
-	if want := append([]byte("echo:"), large...); !bytes.Equal(buf[:n], want) {
-		t.Errorf("large datagram round-tripped %d bytes, want %d", n, len(want))
-	}
-}
-
-// TestTunnelUDPMuxCloseUnblocksReaders proves the teardown path: closing the mux ends
-// its receive loop and releases anything parked on a flow, which is what stops the
-// host's forward goroutines from outliving the tier.
-func TestTunnelUDPMuxCloseUnblocksReaders(t *testing.T) {
+// TestTunnelCloseReleasesRecv proves the teardown path: a pump parked in Recv must
+// return once the pipe closes, or the session netstack would outlive the tier.
+func TestTunnelCloseReleasesRecv(t *testing.T) {
 	t.Parallel()
 	host, _ := tunnelPair(t)
 
 	if err := host.Up(); err != nil {
 		t.Fatalf("host Up: %v", err)
 	}
-	mux, err := host.NewUDPMux(wgHostAddr, wgClientAddr, false)
-	if err != nil {
-		t.Fatalf("UDP mux: %v", err)
-	}
-
-	accepting := make(chan error, 1)
+	recvd := make(chan error, 1)
 	go func() {
-		_, err := mux.AcceptStream(context.Background())
-		accepting <- err
+		_, err := host.Recv()
+		recvd <- err
 	}()
-
 	time.Sleep(50 * time.Millisecond)
-	if err := mux.Close(); err != nil {
-		t.Fatalf("close mux: %v", err)
+	if err := host.Close(); err != nil {
+		t.Fatalf("close: %v", err)
 	}
-
 	select {
-	case err := <-accepting:
-		if err == nil {
-			t.Error("AcceptStream returned a flow after Close")
+	case err := <-recvd:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Errorf("Recv after Close = %v, want net.ErrClosed", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Error("AcceptStream never returned after Close")
+		t.Fatal("Recv never returned after Close")
 	}
-
-	// Closing twice must be harmless: teardown reaches it from more than one path.
-	if err := mux.Close(); err != nil {
-		t.Errorf("second close: %v", err)
+	if err := host.Send(ipv4Packet(nil)); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("Send after Close = %v, want net.ErrClosed", err)
 	}
 }
 
@@ -347,12 +218,7 @@ func TestTunnelCloseLeavesSubstrateOpen(t *testing.T) {
 	priv, pub := keypair(t)
 	substrate, peer := substratePair(t)
 
-	tun, err := newWGDevice(substrate, wgConfig{
-		PrivateKey:    priv,
-		PeerPublicKey: pub,
-		Local:         wgClientAddr,
-		Peer:          wgHostAddr,
-	})
+	tun, err := newWGDevice(substrate, wgConfig{PrivateKey: priv, PeerPublicKey: pub})
 	if err != nil {
 		t.Fatalf("build device: %v", err)
 	}
@@ -392,11 +258,7 @@ func TestNewRejectsMissingPeerKey(t *testing.T) {
 	priv, _ := keypair(t)
 	substrate, _ := substratePair(t)
 
-	tun, err := newWGDevice(substrate, wgConfig{
-		PrivateKey: priv,
-		Local:      wgClientAddr,
-		Peer:       wgHostAddr,
-	})
+	tun, err := newWGDevice(substrate, wgConfig{PrivateKey: priv})
 	if !errors.Is(err, errNoPeerKey) {
 		t.Fatalf("New with a zero peer key = %v, want %v", err, errNoPeerKey)
 	}
@@ -415,13 +277,7 @@ func TestWaitHandshakeTimeout(t *testing.T) {
 	// somewhere and nothing ever answers.
 	substrate, _ := substratePair(t)
 
-	tun, err := newWGDevice(substrate, wgConfig{
-		PrivateKey:    priv,
-		PeerPublicKey: pub,
-		Local:         wgClientAddr,
-		Peer:          wgHostAddr,
-		Initiate:      true,
-	})
+	tun, err := newWGDevice(substrate, wgConfig{PrivateKey: priv, PeerPublicKey: pub, Initiate: true})
 	if err != nil {
 		t.Fatalf("build device: %v", err)
 	}
@@ -448,12 +304,7 @@ func TestWaitHandshakeHonoursContext(t *testing.T) {
 	priv, pub := keypair(t)
 	substrate, _ := substratePair(t)
 
-	tun, err := newWGDevice(substrate, wgConfig{
-		PrivateKey:    priv,
-		PeerPublicKey: pub,
-		Local:         wgClientAddr,
-		Peer:          wgHostAddr,
-	})
+	tun, err := newWGDevice(substrate, wgConfig{PrivateKey: priv, PeerPublicKey: pub})
 	if err != nil {
 		t.Fatalf("build device: %v", err)
 	}
@@ -491,26 +342,16 @@ func TestIpcConfigShape(t *testing.T) {
 	tests := []struct {
 		name     string
 		initiate bool
-		local    netip.Addr
-		peer     netip.Addr
 		want     []string
 		unwanted []string
 	}{
 		{
 			name:     "initiator",
 			initiate: true,
-			local:    wgClientAddr,
-			peer:     wgHostAddr,
-			want: []string{
-				"allowed_ip=10.64.0.1/32\n",
-				"persistent_keepalive_interval=25\n",
-			},
+			want:     []string{"persistent_keepalive_interval=25\n"},
 		},
 		{
-			name:  "responder",
-			local: wgHostAddr,
-			peer:  wgClientAddr,
-			want:  []string{"allowed_ip=10.64.0.2/32\n"},
+			name: "responder",
 			// Silence until spoken to is the whole point: a responder that sends a
 			// keepalive on Up is a responder that initiates.
 			unwanted: []string{"persistent_keepalive_interval="},
@@ -522,8 +363,6 @@ func TestIpcConfigShape(t *testing.T) {
 			cfg := wgConfig{
 				PrivateKey:    [32]byte{1},
 				PeerPublicKey: [32]byte{2},
-				Local:         tt.local,
-				Peer:          tt.peer,
 				Initiate:      tt.initiate,
 			}
 			got := ipcConfig(cfg, newBind(newFakeConn()))
@@ -531,6 +370,7 @@ func TestIpcConfigShape(t *testing.T) {
 			want := append([]string{
 				"private_key=0100000000000000000000000000000000000000000000000000000000000000\n",
 				"public_key=0200000000000000000000000000000000000000000000000000000000000000\n",
+				"allowed_ip=0.0.0.0/0\n",
 				"endpoint=127.0.0.1:51820\n",
 			}, tt.want...)
 			for _, line := range want {

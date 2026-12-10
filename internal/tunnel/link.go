@@ -2,7 +2,6 @@ package tunnel
 
 import (
 	"context"
-	"errors"
 	"io"
 	"sync"
 	"time"
@@ -19,9 +18,6 @@ const (
 	linkGone   = "gone"
 	linkClosed = "closed"
 )
-
-// errLegacyPeer: the peer predates the control protocol, so only its disconnect ends the session.
-var errLegacyPeer = errors.New("peer does not speak the control protocol")
 
 type ctrlStream interface {
 	io.ReadWriteCloser
@@ -66,13 +62,9 @@ func (l *link) run(ctx context.Context, gone <-chan struct{}, reopen func(contex
 					retry = time.After(reopenInterval)
 				}
 			case <-retry:
-				next, err := reopen(ctx)
-				switch {
-				case errors.Is(err, errLegacyPeer):
-					reopen = nil
-				case err != nil:
+				if next, err := reopen(ctx); err != nil {
 					retry = time.After(reopenInterval)
-				default:
+				} else {
 					l.adopt(next)
 				}
 			case <-changed:

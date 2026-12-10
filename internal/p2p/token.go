@@ -19,16 +19,18 @@ type TokenVersion uint16
 
 const (
 	// gob omits the absent field, so an unversioned original token decodes as Legacy.
-	TokenVersionLegacy  TokenVersion = 0
-	TokenVersionCurrent TokenVersion = 1
+	TokenVersionLegacy TokenVersion = 0
+	// TokenVersionGeneration2 tokens come from builds speaking protocol generation 2.
+	TokenVersionGeneration2 TokenVersion = 1
+	TokenVersionCurrent     TokenVersion = 2
 )
 
-const ProtocolGeneration = 2
+const ProtocolGeneration = 3
 
 const (
-	ProtocolID          protocol.ID = "/mtunnel/2.0.0"
-	NegotiateProtocolID protocol.ID = "/mtunnel/negotiate/2.0.0"
-	ControlProtocolID   protocol.ID = "/mtunnel/control/2.0.0"
+	DataProtocolID      protocol.ID = "/mtunnel/data/3.0.0"
+	NegotiateProtocolID protocol.ID = "/mtunnel/negotiate/3.0.0"
+	ControlProtocolID   protocol.ID = "/mtunnel/control/3.0.0"
 )
 
 var ErrTokenVersionUnsupported = errors.New("unsupported token version")
@@ -40,15 +42,17 @@ type Protocols struct {
 }
 
 func CurrentProtocols() Protocols {
-	return Protocols{Data: ProtocolID, Negotiate: NegotiateProtocolID, Control: ControlProtocolID}
+	return Protocols{Data: DataProtocolID, Negotiate: NegotiateProtocolID, Control: ControlProtocolID}
 }
 
 func ProtocolsFor(v TokenVersion) (Protocols, error) {
 	switch v {
 	case TokenVersionCurrent:
 		return CurrentProtocols(), nil
+	case TokenVersionGeneration2:
+		return Protocols{}, fmt.Errorf("%w: token version %d was produced by a protocol generation 2 build; this build speaks generation %d and cannot reach it - upgrade the host", ErrTokenVersionUnsupported, v, ProtocolGeneration)
 	case TokenVersionLegacy:
-		return Protocols{}, fmt.Errorf("%w: the token carries no version, so it was produced by a pre-generation-%d build speaking /mtunnel/1.0.0; this build speaks %s and cannot reach it - upgrade the host", ErrTokenVersionUnsupported, ProtocolGeneration, ProtocolID)
+		return Protocols{}, fmt.Errorf("%w: the token carries no version, so it was produced by an original build speaking /mtunnel/1.0.0; this build speaks generation %d and cannot reach it - upgrade the host", ErrTokenVersionUnsupported, ProtocolGeneration)
 	default:
 		return Protocols{}, fmt.Errorf("%w: token version %d is newer than this build's %d - upgrade the client", ErrTokenVersionUnsupported, v, TokenVersionCurrent)
 	}
@@ -58,10 +62,9 @@ func ProtocolsFor(v TokenVersion) (Protocols, error) {
 // zero values, ignores unknown fields and matches kinds, which keeps old and new tokens readable.
 // Changing a kind, reusing a name or adding marshal methods needs a new TokenVersion; token_test.go pins the bytes.
 type Token struct {
-	Version         TokenVersion
-	Network         endpoint.Network
-	ID              peer.ID
-	WireGuardPubKey [32]byte
+	Version TokenVersion
+	Network endpoint.Network
+	ID      peer.ID
 }
 
 func (t Token) Encode() (string, error) {

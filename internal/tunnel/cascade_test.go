@@ -3,7 +3,6 @@ package tunnel
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -13,6 +12,7 @@ import (
 	"mtunnel-libp2p/internal/carrier"
 	"mtunnel-libp2p/internal/endpoint"
 	"mtunnel-libp2p/internal/nat"
+	"mtunnel-libp2p/internal/vnet"
 )
 
 // These tests drive the real fallback ladder - the real WireGuard device, the real
@@ -139,12 +139,12 @@ type hostCarrier struct {
 	served *[]carrier.ID
 }
 
-func (c hostCarrier) Serve(ctx context.Context, substrate net.Conn, p carrier.Peer) (carrier.Link, error) {
+func (c hostCarrier) Serve(ctx context.Context, substrate net.Conn, peerCredential []byte) (carrier.Pipe, error) {
 	*c.served = append(*c.served, c.ID())
 	if c.refuse {
-		return carrier.Link{}, errors.New("refused by test")
+		return nil, errors.New("refused by test")
 	}
-	return c.Carrier.Serve(ctx, substrate, p)
+	return c.Carrier.Serve(ctx, substrate, peerCredential)
 }
 
 // cascadeRun is one two-sided run: the client's climb against the production
@@ -157,12 +157,12 @@ type cascadeRun struct {
 	served  []carrier.ID
 }
 
-func runCascade(t *testing.T, shape substrateShape, network endpoint.Network, refuse ...carrier.ID) cascadeRun {
+func runCascade(t *testing.T, shape substrateShape, refuse ...carrier.ID) cascadeRun {
 	t.Helper()
 
 	opts := Options{HandshakeTimeout: cascadeHandshakeTimeout}
-	client := testEnv(t, opts, network.Datagram())
-	host := testEnv(t, opts, network.Datagram())
+	client := testEnv(t, opts)
+	host := testEnv(t, opts)
 	clientSub, hostSub := substratePair(t, shape)
 	client.newAgent = fixedAgent(clientSub, "client")
 	host.newAgent = fixedAgent(hostSub, "host")
@@ -206,49 +206,54 @@ func runCascade(t *testing.T, shape substrateShape, network endpoint.Network, re
 	return run
 }
 
-// TestCascadeFallsBackFromWireGuardToQUIC: the client tries
-// WireGuard, gets nothing back, tears it down, and brings QUIC up on the very same
-// punched conn - and the tunnel then carries bytes, which is a stronger claim than
-// "the handshake completed".
+// TestCascadeCarriesTraffic runs the ladder to each upper tier and then carries TCP and
+// UDP through a session netstack on the winning pipe - a stronger claim than "the
+// handshake completed".
 //
-// It is also the regression test for a substrate handed on in an unusable state. The
-// WireGuard bind releases its receive loop with a read deadline in the past; if it
-// does not clear that deadline on the way out, every QUIC read here fails instantly
-// and the second rung can never come up.
+// The QUIC rows are also the regression test for a substrate handed on in an unusable
+// state: the client tries WireGuard, gets nothing back, tears it down, and brings QUIC up
+// on the very same punched conn. The WireGuard bind releases its receive loop with a read
+// deadline in the past; if it does not clear that deadline on the way out, every QUIC read
+// fails instantly and the second rung can never come up.
 //
-// The two rows are the same ladder over the two substrate shapes - see substrateShape.
-// Only the punched row proves anything about production; the raw row is what tells you
-// whether a failure came from deadlineConn or from a rung.
-func TestCascadeFallsBackFromWireGuardToQUIC(t *testing.T) {
+// Only the punched rows prove anything about production; the raw row is what tells you
+// whether a failure came from deadlineConn or from a rung - see substrateShape.
+func TestCascadeCarriesTraffic(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name  string
-		shape substrateShape
+		name    string
+		shape   substrateShape
+		refuse  []carrier.ID
+		want    carrier.ID
+		network endpoint.Network
 	}{
-		{"punched", punchedSubstrate},
-		{"raw", rawSubstrate},
+		{"wireguard tcp", punchedSubstrate, nil, carrier.WireGuard, endpoint.TCP},
+		{"wireguard udp", punchedSubstrate, nil, carrier.WireGuard, endpoint.UDP},
+		{"quic after wireguard tcp", punchedSubstrate, []carrier.ID{carrier.WireGuard}, carrier.QUIC, endpoint.TCP},
+		{"quic after wireguard udp", punchedSubstrate, []carrier.ID{carrier.WireGuard}, carrier.QUIC, endpoint.UDP},
+		{"quic after wireguard raw", rawSubstrate, []carrier.ID{carrier.WireGuard}, carrier.QUIC, endpoint.TCP},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			run := runCascade(t, tc.shape, endpoint.TCP, carrier.WireGuard)
+			run := runCascade(t, tc.shape, tc.refuse...)
 			if run.err != nil {
 				t.Fatalf("climb: %v (host: %v)", run.err, run.hostErr)
 			}
 			if run.hostErr != nil {
 				t.Fatalf("host half: %v", run.hostErr)
 			}
-			if run.client.id != carrier.QUIC {
-				t.Fatalf("client settled on tier %q, want %q", run.client.id, carrier.QUIC)
+			if run.client.id != tc.want {
+				t.Fatalf("client settled on tier %q, want %q", run.client.id, tc.want)
 			}
-			if run.host.id != carrier.QUIC {
-				t.Fatalf("host stood up tier %q, want %q", run.host.id, carrier.QUIC)
+			if run.host.id != tc.want {
+				t.Fatalf("host stood up tier %q, want %q", run.host.id, tc.want)
 			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), cascadeDeadline)
 			defer cancel()
-			echoThrough(t, ctx, run.client.link.Opener, run.host.link.Acceptor)
+			echoThrough(t, ctx, run.client.pipe, run.host.pipe, tc.network)
 		})
 	}
 }
@@ -260,7 +265,7 @@ func TestCascadeFallsBackFromWireGuardToQUIC(t *testing.T) {
 func TestCascadeExhaustsEveryRung(t *testing.T) {
 	t.Parallel()
 
-	run := runCascade(t, punchedSubstrate, endpoint.TCP, carrier.WireGuard, carrier.QUIC)
+	run := runCascade(t, punchedSubstrate, carrier.WireGuard, carrier.QUIC)
 	if run.err == nil {
 		t.Fatalf("climb unexpectedly succeeded on tier %q", run.client.id)
 	}
@@ -293,7 +298,7 @@ func TestCascadeExhaustsEveryRung(t *testing.T) {
 func TestCascadeStopsWhenTheSubstrateIsAbandoned(t *testing.T) {
 	t.Parallel()
 
-	run := runCascade(t, stubDeadlineSubstrate, endpoint.TCP, carrier.WireGuard)
+	run := runCascade(t, stubDeadlineSubstrate, carrier.WireGuard)
 	if run.err == nil {
 		t.Fatalf("climb unexpectedly succeeded on tier %q", run.client.id)
 	}
@@ -315,81 +320,64 @@ func TestCascadeStopsWhenTheSubstrateIsAbandoned(t *testing.T) {
 	}
 }
 
-// TestCascadeCarriesForwardedUDP runs the same fallback with a UDP-forwarded service,
-// which selects each tier's datagram sub-mode. It is a separate test rather than a
-// table row because the sub-mode swap reaches all the way down: a QUIC stream becomes
-// a QUIC datagram carrying flowmux frames, and only an end-to-end round trip shows
-// that the substitution held together.
-func TestCascadeCarriesForwardedUDP(t *testing.T) {
-	t.Parallel()
-
-	run := runCascade(t, punchedSubstrate, endpoint.UDP, carrier.WireGuard)
-	if run.err != nil {
-		t.Fatalf("climb: %v (host: %v)", run.err, run.hostErr)
-	}
-	if run.hostErr != nil {
-		t.Fatalf("host half: %v", run.hostErr)
-	}
-	if run.client.id != carrier.QUIC {
-		t.Fatalf("client settled on tier %q, want %q", run.client.id, carrier.QUIC)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), cascadeDeadline)
-	defer cancel()
-	echoThrough(t, ctx, run.client.link.Opener, run.host.link.Acceptor)
-}
-
-// echoThrough opens one forwarded connection over the winning tier and bounces a
-// payload off the host end of it, which is the only evidence that the tier is
-// actually carrying traffic rather than merely built.
-func echoThrough(t *testing.T, ctx context.Context, opener endpoint.Opener, acceptor endpoint.Acceptor) {
+// echoThrough runs a session netstack on each end of the winning pipe and bounces a
+// payload off the host end of one virtual connection, which is the only evidence that
+// the tier is actually carrying traffic rather than merely built.
+func echoThrough(t *testing.T, ctx context.Context, clientPipe, hostPipe carrier.Pipe, network endpoint.Network) {
 	t.Helper()
 
-	const payload = "cascade round trip"
+	host, err := vnet.NewHost(hostPipe, string(network))
+	if err != nil {
+		t.Fatalf("host netstack: %v", err)
+	}
+	defer host.Close()
+	client, err := vnet.NewClient(clientPipe)
+	if err != nil {
+		t.Fatalf("client netstack: %v", err)
+	}
+	defer client.Close()
 
-	echoed := make(chan error, 1)
 	go func() {
-		echoed <- func() error {
-			s, err := acceptor.AcceptStream(ctx)
+		c, err := host.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 65535)
+		for {
+			n, err := c.Read(buf)
 			if err != nil {
-				return fmt.Errorf("accept: %w", err)
+				return
 			}
-			defer s.Close()
-
-			buf := make([]byte, len(payload))
-			if _, err := io.ReadFull(s, buf); err != nil {
-				return fmt.Errorf("read: %w", err)
+			if _, err := c.Write(buf[:n]); err != nil {
+				return
 			}
-			if _, err := s.Write(buf); err != nil {
-				return fmt.Errorf("write back: %w", err)
-			}
-			return nil
-		}()
+		}
 	}()
 
-	stream, err := opener.OpenStream(ctx)
+	c, err := client.Dial(ctx, string(network))
 	if err != nil {
-		t.Fatalf("open forwarded connection: %v", err)
+		t.Fatalf("dial %s through the tunnel: %v", network, err)
 	}
-	defer stream.Close()
+	defer c.Close()
 
-	if _, err := stream.Write([]byte(payload)); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	got := make([]byte, len(payload))
-	if _, err := io.ReadFull(stream, got); err != nil {
-		t.Fatalf("read back: %v", err)
-	}
-	if string(got) != payload {
-		t.Errorf("round trip returned %q, want %q", got, payload)
-	}
-
-	select {
-	case err := <-echoed:
-		if err != nil && !errors.Is(err, io.EOF) {
-			t.Errorf("host end of the forwarded connection: %v", err)
+	payload := []byte("cascade round trip")
+	got := make([]byte, 65535)
+	// The pipe is unreliable, and UDP above it has nothing to retransmit with.
+	for attempt := 0; ; attempt++ {
+		if _, err := c.Write(payload); err != nil {
+			t.Fatalf("write: %v", err)
 		}
-	case <-ctx.Done():
-		t.Error("host end of the forwarded connection never finished")
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		n, err := io.ReadAtLeast(c, got, len(payload))
+		if err == nil {
+			if string(got[:n]) != string(payload) {
+				t.Fatalf("round trip returned %q, want %q", got[:n], payload)
+			}
+			return
+		}
+		if network == endpoint.TCP || attempt == 10 || ctx.Err() != nil {
+			t.Fatalf("read back: %v", err)
+		}
 	}
 }

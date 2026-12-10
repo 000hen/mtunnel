@@ -2,34 +2,38 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"log"
+	"net"
 	"sync"
+	"time"
 
 	"mtunnel-libp2p/internal/carrier"
 	"mtunnel-libp2p/internal/endpoint"
+	"mtunnel-libp2p/internal/vnet"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
-// hostPeer outlives the peer's session, which exists only while forwarded streams do.
 type hostPeer struct {
 	link  *link
-	plane plane
+	tier  carrier.ID
+	floor *floorPipe // set only on the floor, where the client's data streams are adopted
+	addr  string
 	stop  context.CancelFunc
 }
 
-// SessionManager emits exactly one CONNECTED when a peer's first forwarded stream begins and one
-// DISCONNECT when its last ends, however many streams share the peer's connection.
+// SessionManager emits exactly one CONNECTED when a peer session attaches and one DISCONNECT
+// when it ends, however many virtual connections it carries.
 type SessionManager struct {
-	mu       sync.Mutex
-	sessions    map[peer.ID]int
+	mu          sync.Mutex
 	peers       map[peer.ID]*hostPeer
 	negotiating map[peer.ID]int
+	attached    chan struct{} // closed and replaced on every attach, and closed by Shutdown
 	network     network.Network
-	emitter  *Emitter
+	emitter     *Emitter
 
-	handlers    sync.WaitGroup
 	negotiators sync.WaitGroup
 	// closing is set under mu, the same lock every Add takes, so no Add races Wait.
 	closing bool
@@ -37,9 +41,9 @@ type SessionManager struct {
 
 func NewSessionManager(network network.Network, emitter *Emitter) *SessionManager {
 	return &SessionManager{
-		sessions:    make(map[peer.ID]int),
 		peers:       make(map[peer.ID]*hostPeer),
 		negotiating: make(map[peer.ID]int),
+		attached:    make(chan struct{}),
 		network:     network,
 		emitter:     emitter,
 	}
@@ -65,7 +69,7 @@ func (sm *SessionManager) endNegotiation(id peer.ID) {
 	sm.negotiators.Done()
 }
 
-// attach retires any plane hp displaces; during shutdown it retires hp instead.
+// attach starts hp's session and ends any session it displaces; during shutdown it stops hp instead.
 func (sm *SessionManager) attach(id peer.ID, hp *hostPeer) {
 	sm.mu.Lock()
 	if sm.closing {
@@ -75,59 +79,26 @@ func (sm *SessionManager) attach(id peer.ID, hp *hostPeer) {
 	}
 	displaced := sm.peers[id]
 	sm.peers[id] = hp
+	if displaced != nil {
+		sm.emitter.Emit(Output{Action: DISCONNECT, SessionId: id})
+	}
+	sm.emitter.Emit(Output{Action: CONNECTED, SessionId: id, Addr: hp.addr, Tier: hp.tier})
+	close(sm.attached)
+	sm.attached = make(chan struct{})
 	sm.mu.Unlock()
 	if displaced != nil {
 		displaced.stop()
 	}
 }
 
-// detach checks identity: a stale plane may still be unwinding after its replacement attached.
+// detach checks identity: a stale session may still be unwinding after its replacement attached.
 func (sm *SessionManager) detach(id peer.ID, hp *hostPeer) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if sm.peers[id] == hp {
 		delete(sm.peers, id)
+		sm.emitter.Emit(Output{Action: DISCONNECT, SessionId: id})
 	}
-}
-
-// If BeginStream returns true the caller must call EndStream exactly once.
-func (sm *SessionManager) BeginStream(id peer.ID, conn network.Conn) bool {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-	if sm.closing {
-		return false
-	}
-	sm.handlers.Add(1)
-	sm.sessions[id]++
-	if sm.sessions[id] > 1 {
-		return true
-	}
-
-	tier := carrier.Libp2p
-	if hp, ok := sm.peers[id]; ok {
-		tier = hp.plane.id
-	}
-	sm.emitter.Emit(Output{
-		Action:    CONNECTED,
-		SessionId: id,
-		Addr:      conn.RemoteMultiaddr().String(),
-		Tier:      tier,
-	})
-	return true
-}
-
-func (sm *SessionManager) EndStream(id peer.ID) {
-	sm.mu.Lock()
-	if n, ok := sm.sessions[id]; ok {
-		if n <= 1 {
-			delete(sm.sessions, id)
-			sm.emitter.Emit(Output{Action: DISCONNECT, SessionId: id})
-		} else {
-			sm.sessions[id] = n - 1
-		}
-	}
-	sm.mu.Unlock()
-	sm.handlers.Done()
 }
 
 // A peer with no session gets Bye; one still negotiating (its punch may time out first) is reset to retry.
@@ -146,39 +117,54 @@ func (sm *SessionManager) adoptControl(id peer.ID, s ctrlStream) {
 	}
 }
 
+// adoptData hands a client's floor data stream to its session. The client opens it as soon as its
+// own negotiation ends, which can be before the host's session attaches, so a stream from a peer
+// still negotiating waits for the attach rather than costing the client a reopen interval.
+func (sm *SessionManager) adoptData(id peer.ID, s dataStream) {
+	deadline := time.NewTimer(negotiateTimeout)
+	defer deadline.Stop()
+	for {
+		sm.mu.Lock()
+		hp, pending, closing, attached := sm.peers[id], sm.negotiating[id] > 0, sm.closing, sm.attached
+		sm.mu.Unlock()
+		switch {
+		case closing:
+		case hp != nil && hp.floor != nil:
+			hp.floor.adopt(s)
+			return
+		case hp == nil && pending:
+			select {
+			case <-attached:
+				continue
+			case <-deadline.C:
+			}
+		}
+		_ = s.Reset()
+		return
+	}
+}
+
 func (sm *SessionManager) Remove(id peer.ID) {
 	sm.mu.Lock()
-	if _, ok := sm.sessions[id]; !ok {
+	hp := sm.peers[id]
+	if hp == nil {
 		sm.mu.Unlock()
 		return
 	}
-	hp := sm.peers[id]
 	delete(sm.peers, id)
+	sm.emitter.Emit(Output{Action: DISCONNECT, SessionId: id})
 	sm.mu.Unlock()
 
-	// Bye is written outside the lock, so re-check the session to keep its DISCONNECT single;
-	// the peer is closed regardless, since a legacy client never reads Bye.
-	if hp != nil {
-		hp.link.bye()
-	}
-	sm.mu.Lock()
+	hp.link.bye()
 	sm.closePeer(id)
-	if _, ok := sm.sessions[id]; ok {
-		delete(sm.sessions, id)
-		sm.emitter.Emit(Output{Action: DISCONNECT, SessionId: id})
-	}
-	sm.mu.Unlock()
-
-	if hp != nil {
-		hp.stop()
-	}
+	hp.stop()
 }
 
 func (sm *SessionManager) List() []peer.ID {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	var ids []peer.ID
-	for id := range sm.sessions {
+	for id := range sm.peers {
 		ids = append(ids, id)
 	}
 	return ids
@@ -189,22 +175,20 @@ func (sm *SessionManager) Shutdown() {
 	sm.closing = true
 	peers := sm.peers
 	sm.peers = make(map[peer.ID]*hostPeer)
+	close(sm.attached)
 	sm.mu.Unlock()
 
-	// Peers stop first: stream resets never reach a plane above the floor, and a negotiator
-	// serving one returns only after its forwards drain.
+	for id := range peers {
+		sm.emitter.Emit(Output{Action: DISCONNECT, SessionId: id})
+	}
+	// Peers stop first: each negotiator serves its session until stopped, so waiting first would hang.
 	for _, hp := range peers {
 		hp.link.bye()
 		hp.stop()
 	}
-
-	sm.mu.Lock()
-	for id := range sm.sessions {
+	for id := range peers {
 		sm.closePeer(id)
 	}
-	sm.sessions = make(map[peer.ID]int)
-	sm.mu.Unlock()
-	sm.handlers.Wait()
 	sm.negotiators.Wait()
 }
 
@@ -217,14 +201,27 @@ func (sm *SessionManager) closePeer(id peer.ID) {
 	_ = sm.network.ClosePeer(id)
 }
 
-// desynced: the negotiate stream is reset only after the peer is attached, because the reset
-// prompts the client to reopen its control link, and a reopen arriving first would get Bye.
+// servePeer runs one session until its control link ends. desynced: the negotiate stream is
+// reset only after the peer is attached, because the reset prompts the client to reopen its
+// control link, and a reopen arriving first would get Bye.
 func (sm *SessionManager) servePeer(ctx context.Context, s network.Stream, p plane, ep endpoint.Endpoint, port int, desynced bool) {
 	conn := s.Conn()
 	remote := conn.RemotePeer()
-	planeCtx, stop := context.WithCancel(ctx)
+	ctx, stop := context.WithCancel(ctx)
 	defer stop()
-	hp := &hostPeer{link: newLink(s), plane: p, stop: stop}
+
+	hp := &hostPeer{link: newLink(s), tier: p.id, addr: conn.RemoteMultiaddr().String(), stop: stop}
+	if p.id == carrier.Libp2p {
+		hp.floor = newFloorPipe()
+		p.pipe = hp.floor
+	}
+	stack, err := vnet.NewHost(p.pipe, string(ep.Network()))
+	if err != nil {
+		log.Printf("Session data plane for %s failed: %v", remote, err)
+		_ = s.Reset()
+		_ = p.close()
+		return
+	}
 	sm.attach(remote, hp)
 	defer sm.detach(remote, hp)
 	if desynced {
@@ -234,87 +231,49 @@ func (sm *SessionManager) servePeer(ctx context.Context, s network.Stream, p pla
 	gone, stopGone := peerGone(sm.network, remote)
 	defer stopGone()
 
-	var live streamSet
 	var teardown sync.WaitGroup
 	teardown.Go(func() {
-		hp.link.run(planeCtx, gone, nil)
+		hp.link.run(ctx, either(gone, stack.Done()), nil)
 		stop()
 		hp.link.close()
+		_ = stack.Close()
 		_ = p.close()
-		// A WireGuard conn whose device stopped blocks in Read forever; only closing the stream releases it.
-		live.closeAll()
 	})
-	if p.link.Acceptor != nil {
-		sm.acceptLoop(planeCtx, conn, p, ep, port, &live)
-		stop()
-	}
+	serveConns(ctx, stack, ep, port, remote)
+	stop()
 	teardown.Wait()
 }
 
-func (sm *SessionManager) acceptLoop(ctx context.Context, conn network.Conn, p plane, ep endpoint.Endpoint, port int, live *streamSet) {
-	var handlers sync.WaitGroup
-	defer handlers.Wait()
-
-	remote := conn.RemotePeer()
+// serveConns returns once the stack stops accepting, after every forward it started has ended.
+func serveConns(ctx context.Context, stack *vnet.Host, ep endpoint.Endpoint, port int, remote peer.ID) {
+	var forwards sync.WaitGroup
+	defer forwards.Wait()
 	for {
-		s, err := p.link.Acceptor.AcceptStream(ctx)
+		c, err := stack.Accept()
 		if err != nil {
-			if ctx.Err() == nil {
-				log.Printf("%s listener for %s stopped: %v", p.id, remote, err)
+			if ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+				log.Printf("Virtual listener for %s stopped: %v", remote, err)
 			}
 			return
 		}
-		if !live.add(s) {
-			_ = s.Close()
-			return
-		}
-		if !sm.BeginStream(remote, conn) {
-			live.remove(s)
-			_ = s.Close()
-			return
-		}
-		handlers.Go(func() {
-			defer sm.EndStream(remote)
-			defer live.remove(s)
-			handleHostStream(ctx, ep, s, remote, port)
+		forwards.Go(func() {
+			log.Printf("New connection from %s (%s)", remote, c.RemoteAddr())
+			ep.Serve(ctx, c, port)
+			log.Printf("Connection closed for %s (%s)", remote, c.RemoteAddr())
 		})
 	}
 }
 
-type streamSet struct {
-	mu      sync.Mutex
-	streams map[endpoint.Stream]struct{}
-	closed  bool
-}
-
-func (set *streamSet) add(s endpoint.Stream) bool {
-	set.mu.Lock()
-	defer set.mu.Unlock()
-	if set.closed {
-		return false
-	}
-	if set.streams == nil {
-		set.streams = make(map[endpoint.Stream]struct{})
-	}
-	set.streams[s] = struct{}{}
-	return true
-}
-
-func (set *streamSet) remove(s endpoint.Stream) {
-	set.mu.Lock()
-	defer set.mu.Unlock()
-	delete(set.streams, s)
-}
-
-func (set *streamSet) closeAll() {
-	set.mu.Lock()
-	set.closed = true
-	streams := set.streams
-	set.streams = nil
-	set.mu.Unlock()
-	for s := range streams {
-		_ = s.Close()
-	}
+func either(a, b <-chan struct{}) <-chan struct{} {
+	ch := make(chan struct{})
+	go func() {
+		select {
+		case <-a:
+		case <-b:
+		}
+		close(ch)
+	}()
+	return ch
 }
 
 // One connection closing is not a disconnect: libp2p cycles relay and direct connections while punching.

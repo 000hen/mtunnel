@@ -14,20 +14,20 @@ type tcpEndpoint struct{}
 
 func (tcpEndpoint) Network() Network { return TCP }
 
-func (tcpEndpoint) Listen(ctx context.Context, port int, open Opener) (*Listener, error) {
+func (tcpEndpoint) Listen(ctx context.Context, port int, dial Dialer) (*Listener, error) {
 	ln, err := net.Listen("tcp", fmt.Sprintf("localhost:%d", port))
 	if err != nil {
 		return nil, err
 	}
-	serve := func() { acceptLocalConns(ctx, open, ln) }
+	serve := func() { acceptLocalConns(ctx, dial, ln) }
 	return &Listener{Addr: ln.Addr(), serve: serve, close: ln.Close}, nil
 }
 
-func (tcpEndpoint) Serve(ctx context.Context, s Stream, port int) {
-	dialLocal(ctx, TCP, s, port, func(s Stream, conn net.Conn) { pipe(s, conn) })
+func (tcpEndpoint) Serve(ctx context.Context, conn net.Conn, port int) {
+	dialLocal(ctx, string(TCP), conn, port, func(virtual, local net.Conn) { pipe(virtual, local) })
 }
 
-func acceptLocalConns(ctx context.Context, open Opener, ln net.Listener) {
+func acceptLocalConns(ctx context.Context, dial Dialer, ln net.Listener) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
@@ -41,26 +41,28 @@ func acceptLocalConns(ctx context.Context, open Opener, ln net.Listener) {
 			log.Printf("Failed to accept local connection: %v", err)
 			continue
 		}
-		wg.Go(func() { handleLocalConn(ctx, open, conn) })
+		wg.Go(func() { handleLocalConn(ctx, dial, conn) })
 	}
 }
 
-func handleLocalConn(ctx context.Context, open Opener, conn net.Conn) {
+func handleLocalConn(ctx context.Context, dial Dialer, conn net.Conn) {
 	defer conn.Close()
 
-	s, err := open.OpenStream(ctx)
+	virtual, err := dialVirtual(ctx, dial)
 	if err != nil {
-		log.Printf("Failed to open tunnel stream: %v", err)
+		log.Printf("Failed to open tunnel connection: %v", err)
 		return
 	}
-	defer s.Close()
+	defer virtual.Close()
 
-	log.Println("Opened tunnel stream")
-	pipe(s, conn)
-	log.Println("Closed tunnel stream")
+	log.Println("Opened tunnel connection")
+	pipe(virtual, conn)
+	log.Println("Closed tunnel connection")
 }
 
-// pipe half-closes each destination so the far end sees a clean EOF.
+// pipe half-closes each destination on EOF so the far end sees a clean close. Any error aborts
+// both sides instead: the surviving direction could otherwise block forever writing to a peer
+// that stopped reading because nothing drains it any more.
 func pipe(a, b io.ReadWriteCloser) {
 	var wg sync.WaitGroup
 	wg.Go(func() { copyAndCloseWrite(a, b) })
@@ -69,8 +71,13 @@ func pipe(a, b io.ReadWriteCloser) {
 }
 
 func copyAndCloseWrite(dst, src io.ReadWriteCloser) {
-	if _, err := io.Copy(dst, src); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
-		log.Printf("Forwarding error: %v", err)
+	if _, err := io.Copy(dst, src); err != nil {
+		if !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
+			log.Printf("Forwarding error: %v", err)
+		}
+		_ = dst.Close()
+		_ = src.Close()
+		return
 	}
 	if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 		_ = cw.CloseWrite()

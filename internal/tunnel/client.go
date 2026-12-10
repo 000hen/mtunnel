@@ -4,13 +4,17 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"sync"
 
+	"mtunnel-libp2p/internal/carrier"
 	"mtunnel-libp2p/internal/endpoint"
 	"mtunnel-libp2p/internal/p2p"
+	"mtunnel-libp2p/internal/vnet"
 
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 )
@@ -60,7 +64,7 @@ func RunClient(ctx context.Context, h host.Host, emitter *Emitter, token string,
 		return fmt.Errorf("connect to peer %s: %w", target, err)
 	}
 
-	env, err := newCascadeEnv(opts, ep.Network().Datagram())
+	env, err := newCascadeEnv(opts)
 	if err != nil {
 		p2p.Close(clientDHT, h)
 		return err
@@ -71,7 +75,7 @@ func RunClient(ctx context.Context, h host.Host, emitter *Emitter, token string,
 		p2p.Close(clientDHT, h)
 		return err
 	}
-	p, err := env.negotiateClient(ctx, s, target.String(), decodedToken.WireGuardPubKey)
+	p, err := env.negotiateClient(ctx, s, target.String())
 	if err != nil {
 		p2p.Close(clientDHT, h)
 		return err
@@ -90,25 +94,31 @@ func RunClient(ctx context.Context, h host.Host, emitter *Emitter, token string,
 	h.ConnManager().Protect(target, sessionTag)
 	defer h.ConnManager().Unprotect(target, sessionTag)
 
+	stack, err := openDataPlane(ctx, h, target, opts.P2P, &p)
+	if err != nil {
+		sendBye(s)
+		_ = p.close()
+		p2p.Close(clientDHT, h)
+		return err
+	}
+
 	var wg sync.WaitGroup
 	control := newLink(s)
 	gone, stopGone := peerGone(h.Network(), target)
 	wg.Go(func() {
-		if control.run(ctx, gone, reopenControl(h, target, opts.P2P.Protocols.Control)) != linkClosed {
+		if control.run(ctx, either(gone, stack.Done()), reopenControl(h, target, opts.P2P.Protocols.Control)) != linkClosed {
 			log.Printf("Remote peer %s disconnected", target)
 			requestShutdown("remote peer disconnected")
 		}
 	})
 
-	var opener endpoint.Opener = streamOpener{h: h, target: target, config: opts.P2P}
-	if p.link.Opener != nil {
-		opener = p.link.Opener
-	}
-	forwarder, err := ep.Listen(ctx, localPort, opener)
+	dial := func(ctx context.Context) (net.Conn, error) { return stack.Dial(ctx, string(ep.Network())) }
+	forwarder, err := ep.Listen(ctx, localPort, dial)
 	if err != nil {
 		control.bye()
 		stopGone()
 		cancel()
+		_ = stack.Close()
 		_ = p.close()
 		p2p.Close(clientDHT, h)
 		wg.Wait()
@@ -129,6 +139,7 @@ func RunClient(ctx context.Context, h host.Host, emitter *Emitter, token string,
 	control.bye()
 	stopGone()
 	_ = forwarder.Close()
+	_ = stack.Close()
 	_ = p.close()
 	p2p.Close(clientDHT, h)
 	wg.Wait()
@@ -136,22 +147,22 @@ func RunClient(ctx context.Context, h host.Host, emitter *Emitter, token string,
 	return nil
 }
 
-// A host that never advertised the control protocol is legacy: its link is never reopened.
+func openDataPlane(ctx context.Context, h host.Host, target peer.ID, cfg p2p.Config, p *plane) (*vnet.Client, error) {
+	if p.id == carrier.Libp2p {
+		p.pipe = newClientFloorPipe(ctx, func(ctx context.Context) (dataStream, error) {
+			// Never dial: a redial could resurrect a peer the host just disconnected.
+			return p2p.OpenDataStream(network.WithNoDial(ctx, "mtunnel:data"), h, target, cfg)
+		})
+	}
+	stack, err := vnet.NewClient(p.pipe)
+	if err != nil {
+		return nil, fmt.Errorf("start session data plane: %w", err)
+	}
+	return stack, nil
+}
+
 func reopenControl(h host.Host, target peer.ID, proto protocol.ID) func(context.Context) (ctrlStream, error) {
 	return func(ctx context.Context) (ctrlStream, error) {
-		if supported, _ := h.Peerstore().SupportsProtocols(target, proto); len(supported) == 0 {
-			return nil, errLegacyPeer
-		}
 		return p2p.OpenControlStream(ctx, h, target, proto)
 	}
-}
-
-type streamOpener struct {
-	h      host.Host
-	target peer.ID
-	config p2p.Config
-}
-
-func (o streamOpener) OpenStream(ctx context.Context) (endpoint.Stream, error) {
-	return p2p.OpenStream(ctx, o.h, o.target, o.config)
 }

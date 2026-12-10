@@ -3,8 +3,6 @@ package carrier
 import (
 	"bytes"
 	"context"
-	"errors"
-	"io"
 	"net"
 	"testing"
 	"time"
@@ -12,7 +10,7 @@ import (
 
 const quicTestTimeout = 20 * time.Second
 
-// udpLink presents one end of a real loopback UDP socket quicPair as a net.Conn.
+// udpLink presents one end of a real loopback UDP socket pair as a net.Conn.
 //
 // The tests deliberately use actual sockets rather than an in-memory fake. The whole
 // package is written against the awkward parts of a punched substrate - message
@@ -48,19 +46,19 @@ func udpPair(t *testing.T) (net.Conn, net.Conn) {
 }
 
 type quicPair struct {
-	client, host       *quicTunnel
+	client, host       *quicPipe
 	clientSub, hostSub net.Conn
 }
 
-// establish brings up both ends of a tunnel over a fresh socket quicPair.
-func establish(t *testing.T, datagrams bool) quicPair {
+// establish brings up both ends of a pipe over a fresh socket pair.
+func establish(t *testing.T) quicPair {
 	t.Helper()
 
-	clientID, err := NewIdentity()
+	clientID, err := newQUICIdentity()
 	if err != nil {
 		t.Fatalf("client identity: %v", err)
 	}
-	hostID, err := NewIdentity()
+	hostID, err := newQUICIdentity()
 	if err != nil {
 		t.Fatalf("host identity: %v", err)
 	}
@@ -70,24 +68,16 @@ func establish(t *testing.T, datagrams bool) quicPair {
 	defer cancel()
 
 	type result struct {
-		tunnel *quicTunnel
-		err    error
+		pipe *quicPipe
+		err  error
 	}
 	accepted := make(chan result, 1)
 	go func() {
-		tunnel, err := quicAccept(ctx, hostSub, quicConfig{
-			Identity:        hostID,
-			PeerFingerprint: clientID.Fingerprint,
-			Datagrams:       datagrams,
-		})
-		accepted <- result{tunnel, err}
+		pipe, err := quicAccept(ctx, hostSub, quicConfig{Identity: hostID, PeerFingerprint: clientID.fingerprint})
+		accepted <- result{pipe, err}
 	}()
 
-	client, err := quicDial(ctx, clientSub, quicConfig{
-		Identity:        clientID,
-		PeerFingerprint: hostID.Fingerprint,
-		Datagrams:       datagrams,
-	})
+	client, err := quicDial(ctx, clientSub, quicConfig{Identity: clientID, PeerFingerprint: hostID.fingerprint})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -97,287 +87,58 @@ func establish(t *testing.T, datagrams bool) quicPair {
 	if got.err != nil {
 		t.Fatalf("accept: %v", got.err)
 	}
-	t.Cleanup(func() { _ = got.tunnel.Close() })
+	t.Cleanup(func() { _ = got.pipe.Close() })
 
-	return quicPair{client: client, host: got.tunnel, clientSub: clientSub, hostSub: hostSub}
+	return quicPair{client: client, host: got.pipe, clientSub: clientSub, hostSub: hostSub}
 }
 
-func TestTunnelStreamRoundTrip(t *testing.T) {
+// TestPipeCarriesSessionMTU is what SessionMTU rests on: with path MTU discovery off, a
+// DATAGRAM frame is bounded by quic-go's initial packet size, and a packet the netstack
+// emits at the session MTU must fit in one rather than fail with DatagramTooLargeError.
+func TestPipeCarriesSessionMTU(t *testing.T) {
 	t.Parallel()
 
-	p := establish(t, false)
-	ctx, cancel := context.WithTimeout(context.Background(), quicTestTimeout)
-	defer cancel()
-
-	echoed := make(chan error, 1)
-	go func() {
-		s, err := p.host.AcceptStream(ctx)
-		if err != nil {
-			echoed <- err
-			return
-		}
-		defer s.Close()
-		// io.Copy runs until the peer half-closes, which is what proves CloseWrite
-		// reaches the far end as a clean EOF rather than an abort.
-		_, err = io.Copy(s, s)
-		echoed <- err
-	}()
-
-	s, err := p.client.OpenStream(ctx)
-	if err != nil {
-		t.Fatalf("open stream: %v", err)
+	p := establish(t)
+	if p.client.MTU() < SessionMTU {
+		t.Fatalf("MTU() = %d, below SessionMTU %d", p.client.MTU(), SessionMTU)
 	}
-	payload := bytes.Repeat([]byte("mtunnel-quic-stream."), 1000)
-	if _, err := s.Write(payload); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	cw, ok := s.(interface{ CloseWrite() error })
-	if !ok {
-		t.Fatal("stream does not implement CloseWrite; the TCP forwarder probes for it")
-	}
-	if err := cw.CloseWrite(); err != nil {
-		t.Fatalf("close write: %v", err)
-	}
-
-	got, err := io.ReadAll(s)
-	if err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	if !bytes.Equal(got, payload) {
-		t.Fatalf("echoed %d bytes, want %d", len(got), len(payload))
-	}
-	if err := <-echoed; err != nil {
-		t.Fatalf("host echo: %v", err)
-	}
-}
-
-func TestTunnelStreamsAreIndependent(t *testing.T) {
-	t.Parallel()
-
-	p := establish(t, false)
-	ctx, cancel := context.WithTimeout(context.Background(), quicTestTimeout)
-	defer cancel()
-
-	const streams = 4
-	done := make(chan error, streams)
-	go func() {
-		for range streams {
-			s, err := p.host.AcceptStream(ctx)
-			if err != nil {
-				done <- err
-				return
-			}
-			go func() {
-				defer s.Close()
-				_, _ = io.Copy(s, s)
-			}()
-		}
-	}()
-
-	for i := range streams {
-		s, err := p.client.OpenStream(ctx)
-		if err != nil {
-			t.Fatalf("open stream %d: %v", i, err)
-		}
+	for _, tc := range []struct {
+		name     string
+		from, to *quicPipe
+		size     int
+	}{
+		{"small client to host", p.client, p.host, 40},
+		{"MTU client to host", p.client, p.host, p.client.MTU()},
+		{"MTU host to client", p.host, p.client, p.host.MTU()},
+	} {
+		want := bytes.Repeat([]byte{byte(tc.size)}, tc.size)
+		// Datagrams are unreliable even over loopback, so resend until one lands.
+		got := make(chan []byte, 1)
 		go func() {
-			defer s.Close()
-			want := bytes.Repeat([]byte{byte('a' + i)}, 512)
-			if _, err := s.Write(want); err != nil {
-				done <- err
-				return
-			}
-			s.(interface{ CloseWrite() error }).CloseWrite()
-			got, err := io.ReadAll(s)
-			if err != nil {
-				done <- err
-				return
-			}
-			if !bytes.Equal(got, want) {
-				done <- errors.New("stream crossed with another")
-				return
-			}
-			done <- nil
+			packet, _ := tc.to.Recv()
+			got <- packet
 		}()
-	}
-
-	for range streams {
-		if err := <-done; err != nil {
-			t.Fatalf("stream: %v", err)
-		}
-	}
-}
-
-func TestTunnelDatagramFlowRoundTrip(t *testing.T) {
-	t.Parallel()
-
-	p := establish(t, true)
-	ctx, cancel := context.WithTimeout(context.Background(), quicTestTimeout)
-	defer cancel()
-
-	served := make(chan error, 1)
-	go func() {
-		s, err := p.host.AcceptStream(ctx)
-		if err != nil {
-			served <- err
-			return
-		}
-		defer s.Close()
-		buf := make([]byte, maxDatagramMessage)
-		for range 3 {
-			n, err := s.Read(buf)
-			if err != nil {
-				served <- err
-				return
+		deadline := time.After(quicTestTimeout)
+		ticker := time.NewTicker(100 * time.Millisecond)
+	resend:
+		for {
+			if err := tc.from.Send(want); err != nil {
+				ticker.Stop()
+				t.Fatalf("%s: Send(%d bytes): %v", tc.name, tc.size, err)
 			}
-			if _, err := s.Write(buf[:n]); err != nil {
-				served <- err
-				return
-			}
-		}
-		served <- nil
-	}()
-
-	s, err := p.client.OpenStream(ctx)
-	if err != nil {
-		t.Fatalf("open flow: %v", err)
-	}
-	defer s.Close()
-
-	buf := make([]byte, maxDatagramMessage)
-	for i, size := range []int{200, 2048, maxUDPDatagram} {
-		want := bytes.Repeat([]byte{byte('A' + i)}, size)
-		if _, err := s.Write(want); err != nil {
-			t.Fatalf("write %d: %v", i, err)
-		}
-		n, err := s.Read(buf)
-		if err != nil {
-			t.Fatalf("read %d: %v", i, err)
-		}
-		// One write is one datagram, so a read returns exactly that message - never
-		// two spliced together and never a fragment of the next.
-		if !bytes.Equal(buf[:n], want) {
-			t.Fatalf("datagram %d: got %d bytes, want %d", i, n, len(want))
-		}
-	}
-	if err := <-served; err != nil {
-		t.Fatalf("host: %v", err)
-	}
-}
-
-// Flows share one datagram channel, so the demultiplexer is the only thing keeping
-// them apart. This is the test that would catch it dropping the flow header or
-// mixing IDs.
-func TestTunnelDatagramFlowsAreIndependent(t *testing.T) {
-	t.Parallel()
-
-	p := establish(t, true)
-	ctx, cancel := context.WithTimeout(context.Background(), quicTestTimeout)
-	defer cancel()
-
-	const flows = 5
-	go func() {
-		for range flows {
-			s, err := p.host.AcceptStream(ctx)
-			if err != nil {
-				return
-			}
-			go func() {
-				defer s.Close()
-				buf := make([]byte, 2048)
-				for {
-					n, err := s.Read(buf)
-					if err != nil {
-						return
-					}
-					// Echo with a marker so a reply routed to the wrong flow is
-					// visible rather than merely plausible.
-					if _, err := s.Write(append([]byte("echo:"), buf[:n]...)); err != nil {
-						return
-					}
+			select {
+			case packet := <-got:
+				if !bytes.Equal(packet, want) {
+					t.Fatalf("%s: received %d bytes, want %d", tc.name, len(packet), len(want))
 				}
-			}()
-		}
-	}()
-
-	opened := make([]interface {
-		Read([]byte) (int, error)
-		Write([]byte) (int, error)
-		Close() error
-	}, 0, flows)
-	for i := range flows {
-		s, err := p.client.OpenStream(ctx)
-		if err != nil {
-			t.Fatalf("open flow %d: %v", i, err)
-		}
-		defer s.Close()
-		opened = append(opened, s)
-	}
-
-	// Interleave writes across every flow before reading any reply, so a
-	// demultiplexer that merely happens to preserve order cannot pass.
-	for round := range 3 {
-		for i, s := range opened {
-			if _, err := s.Write([]byte{byte('0' + i), byte('a' + round)}); err != nil {
-				t.Fatalf("flow %d write: %v", i, err)
+				break resend
+			case <-ticker.C:
+			case <-deadline:
+				ticker.Stop()
+				t.Fatalf("%s: no datagram arrived", tc.name)
 			}
 		}
-		for i, s := range opened {
-			buf := make([]byte, 64)
-			n, err := s.Read(buf)
-			if err != nil {
-				t.Fatalf("flow %d read: %v", i, err)
-			}
-			want := []byte{'e', 'c', 'h', 'o', ':', byte('0' + i), byte('a' + round)}
-			if !bytes.Equal(buf[:n], want) {
-				t.Fatalf("flow %d round %d: got %q, want %q", i, round, buf[:n], want)
-			}
-		}
-	}
-}
-
-// Closing a flow must reach the peer promptly. Without the FIN the host end would
-// linger until something else noticed, holding a forwarded local connection open.
-func TestTunnelDatagramFlowCloseReachesPeer(t *testing.T) {
-	t.Parallel()
-
-	p := establish(t, true)
-	ctx, cancel := context.WithTimeout(context.Background(), quicTestTimeout)
-	defer cancel()
-
-	ended := make(chan error, 1)
-	go func() {
-		s, err := p.host.AcceptStream(ctx)
-		if err != nil {
-			ended <- err
-			return
-		}
-		buf := make([]byte, 2048)
-		if _, err := s.Read(buf); err != nil {
-			ended <- err
-			return
-		}
-		_, err = s.Read(buf)
-		ended <- err
-	}()
-
-	s, err := p.client.OpenStream(ctx)
-	if err != nil {
-		t.Fatalf("open flow: %v", err)
-	}
-	if _, err := s.Write([]byte("open the flow")); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-
-	select {
-	case err := <-ended:
-		if !errors.Is(err, io.EOF) {
-			t.Fatalf("host read after peer close = %v, want io.EOF", err)
-		}
-	case <-ctx.Done():
-		t.Fatal("host never observed the flow closing")
+		ticker.Stop()
 	}
 }
 
@@ -387,15 +148,15 @@ func TestTunnelDatagramFlowCloseReachesPeer(t *testing.T) {
 func TestTunnelRejectsMismatchedFingerprint(t *testing.T) {
 	t.Parallel()
 
-	clientID, err := NewIdentity()
+	clientID, err := newQUICIdentity()
 	if err != nil {
 		t.Fatalf("client identity: %v", err)
 	}
-	hostID, err := NewIdentity()
+	hostID, err := newQUICIdentity()
 	if err != nil {
 		t.Fatalf("host identity: %v", err)
 	}
-	impostor, err := NewIdentity()
+	impostor, err := newQUICIdentity()
 	if err != nil {
 		t.Fatalf("impostor identity: %v", err)
 	}
@@ -410,25 +171,25 @@ func TestTunnelRejectsMismatchedFingerprint(t *testing.T) {
 
 	accepted := make(chan error, 1)
 	go func() {
-		tunnel, err := quicAccept(ctx, hostSub, quicConfig{
+		pipe, err := quicAccept(ctx, hostSub, quicConfig{
 			Identity:         hostID,
-			PeerFingerprint:  clientID.Fingerprint,
+			PeerFingerprint:  clientID.fingerprint,
 			HandshakeTimeout: rejectTimeout,
 		})
-		if tunnel != nil {
-			_ = tunnel.Close()
+		if pipe != nil {
+			_ = pipe.Close()
 		}
 		accepted <- err
 	}()
 
 	// The client pins a certificate the host does not hold.
-	tunnel, err := quicDial(ctx, clientSub, quicConfig{
+	pipe, err := quicDial(ctx, clientSub, quicConfig{
 		Identity:         clientID,
-		PeerFingerprint:  impostor.Fingerprint,
+		PeerFingerprint:  impostor.fingerprint,
 		HandshakeTimeout: rejectTimeout,
 	})
 	if err == nil {
-		_ = tunnel.Close()
+		_ = pipe.Close()
 		t.Fatal("dial succeeded against an unpinned certificate")
 	}
 	if e := <-accepted; e == nil {
@@ -439,7 +200,7 @@ func TestTunnelRejectsMismatchedFingerprint(t *testing.T) {
 func TestTunnelRequiresPeerFingerprint(t *testing.T) {
 	t.Parallel()
 
-	id, err := NewIdentity()
+	id, err := newQUICIdentity()
 	if err != nil {
 		t.Fatalf("identity: %v", err)
 	}
@@ -453,7 +214,7 @@ func TestTunnelRequiresPeerFingerprint(t *testing.T) {
 	if _, err := quicDial(ctx, clientSub, quicConfig{Identity: id}); err == nil {
 		t.Fatal("dial accepted a zero peer fingerprint")
 	}
-	if _, err := quicDial(ctx, clientSub, quicConfig{PeerFingerprint: id.Fingerprint}); err == nil {
+	if _, err := quicDial(ctx, clientSub, quicConfig{PeerFingerprint: id.fingerprint}); err == nil {
 		t.Fatal("dial accepted a missing local identity")
 	}
 }
@@ -464,7 +225,7 @@ func TestTunnelRequiresPeerFingerprint(t *testing.T) {
 func TestTunnelCloseLeavesSubstrateUsable(t *testing.T) {
 	t.Parallel()
 
-	p := establish(t, false)
+	p := establish(t)
 
 	if err := p.client.Close(); err != nil {
 		t.Fatalf("client close: %v", err)
@@ -501,40 +262,30 @@ func TestTunnelCloseLeavesSubstrateUsable(t *testing.T) {
 	}
 }
 
-// Closing the tunnel must also release whatever is parked on an accept, or host-side
-// shutdown would hang waiting for a peer that is never coming.
-func TestTunnelCloseReleasesAccept(t *testing.T) {
+// Closing the pipe must also release a parked Recv, or the session netstack's inbound
+// pump would outlive the tier.
+func TestPipeCloseReleasesRecv(t *testing.T) {
 	t.Parallel()
 
-	for _, datagrams := range []bool{false, true} {
-		name := "streams"
-		if datagrams {
-			name = "datagrams"
+	p := establish(t)
+	blocked := make(chan error, 1)
+	go func() {
+		_, err := p.host.Recv()
+		blocked <- err
+	}()
+
+	// Give Recv a moment to actually park before closing under it.
+	time.Sleep(50 * time.Millisecond)
+	if err := p.host.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	select {
+	case err := <-blocked:
+		if err == nil {
+			t.Fatal("Recv returned a packet after Close")
 		}
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			p := establish(t, datagrams)
-			blocked := make(chan error, 1)
-			go func() {
-				_, err := p.host.AcceptStream(context.Background())
-				blocked <- err
-			}()
-
-			// Give the accept a moment to actually park before closing under it.
-			time.Sleep(50 * time.Millisecond)
-			if err := p.host.Close(); err != nil {
-				t.Fatalf("close: %v", err)
-			}
-
-			select {
-			case err := <-blocked:
-				if err == nil {
-					t.Fatal("AcceptStream returned a stream after Close")
-				}
-			case <-time.After(quicTestTimeout):
-				t.Fatal("AcceptStream never returned after Close")
-			}
-		})
+	case <-time.After(quicTestTimeout):
+		t.Fatal("Recv never returned after Close")
 	}
 }

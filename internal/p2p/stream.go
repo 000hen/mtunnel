@@ -14,10 +14,10 @@ import (
 
 const streamOpenTimeout = 30 * time.Second
 
-// OpenStream opens a data stream to target under cfg.ConnectionMode. Relay streams
-// need WithAllowLimitedConn: without it libp2p refuses streams on a relay-only
+// OpenDataStream opens the floor's data stream to target under cfg.ConnectionMode. Relay
+// streams need WithAllowLimitedConn: without it libp2p refuses streams on a relay-only
 // connection, so traffic silently fails until hole punching completes.
-func OpenStream(ctx context.Context, h host.Host, target peer.ID, cfg Config) (network.Stream, error) {
+func OpenDataStream(ctx context.Context, h host.Host, target peer.ID, cfg Config) (network.Stream, error) {
 	proto := cfg.protocols().Data
 
 	switch cfg.ConnectionMode {
