@@ -3,6 +3,7 @@ package vnet
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"sync"
@@ -510,5 +511,84 @@ func TestCloseAfterPipeDiesUnderTraffic(t *testing.T) {
 				t.Fatal("Close hung after the pipe died under traffic")
 			}
 		})
+	}
+}
+
+// TestAcceptAfterCloseRefusesQueuedFlow: a flow still queued when the listener closes is
+// already shut, so handing it out would only start a forward that fails at once.
+func TestAcceptAfterCloseRefusesQueuedFlow(t *testing.T) {
+	t.Parallel()
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	l := newUDPListener(conn)
+	f, _ := l.flow(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000})
+	l.accept <- f
+	_ = l.Close()
+
+	for range 20 {
+		if c, err := l.Accept(); err == nil {
+			t.Fatalf("Accept after Close returned flow %s", c.RemoteAddr())
+		}
+	}
+}
+
+func ipChecksum(b []byte) uint16 {
+	var sum uint32
+	for i := 0; i+1 < len(b); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(b[i:]))
+	}
+	if len(b)%2 == 1 {
+		sum += uint32(b[len(b)-1]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = sum&0xffff + sum>>16
+	}
+	return ^uint16(sum)
+}
+
+func icmpEchoToHost() []byte {
+	p := make([]byte, 20+8+32)
+	p[0] = 0x45
+	binary.BigEndian.PutUint16(p[2:], uint16(len(p)))
+	p[8] = 64
+	p[9] = 1
+	copy(p[12:16], clientAddr.AsSlice())
+	copy(p[16:20], hostAddr.AsSlice())
+	binary.BigEndian.PutUint16(p[10:], ipChecksum(p[:20]))
+	p[20] = 8
+	binary.BigEndian.PutUint16(p[22:], ipChecksum(p[20:]))
+	return p
+}
+
+// TestCloseUnderInboundReplies: a packet the inbound pump injects can make netstack reply from that
+// same goroutine, so closing the device under it would send on a closed channel.
+func TestCloseUnderInboundReplies(t *testing.T) {
+	t.Parallel()
+	echo := icmpEchoToHost()
+	for range 300 {
+		in, out := make(chan []byte, 256), make(chan []byte, 256)
+		h, err := NewHost(&memPipe{in: in, out: out, outage: new(atomic.Bool), closed: make(chan struct{})}, "tcp")
+		if err != nil {
+			t.Fatalf("NewHost: %v", err)
+		}
+		stopFeed, fed := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(fed)
+			for {
+				select {
+				case <-stopFeed:
+					return
+				case in <- echo:
+				}
+			}
+		}()
+		for range 5 {
+			<-out
+		}
+		_ = h.Close()
+		close(stopFeed)
+		<-fed
 	}
 }

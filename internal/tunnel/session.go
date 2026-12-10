@@ -27,10 +27,12 @@ type hostPeer struct {
 // SessionManager emits exactly one CONNECTED when a peer session attaches and one DISCONNECT
 // when it ends, however many virtual connections it carries.
 type SessionManager struct {
-	mu          sync.Mutex
-	peers       map[peer.ID]*hostPeer
+	mu    sync.Mutex
+	peers map[peer.ID]*hostPeer
+	// negotiating counts negotiations still deciding a tier, not handlers: it drops at attach or on
+	// failure, while the handler itself runs for the whole session under negotiators.
 	negotiating map[peer.ID]int
-	attached    chan struct{} // closed and replaced on every attach, and closed by Shutdown
+	settled     chan struct{} // closed and replaced whenever a negotiation ends, and closed by Shutdown
 	network     network.Network
 	emitter     *Emitter
 
@@ -43,7 +45,7 @@ func NewSessionManager(network network.Network, emitter *Emitter) *SessionManage
 	return &SessionManager{
 		peers:       make(map[peer.ID]*hostPeer),
 		negotiating: make(map[peer.ID]int),
-		attached:    make(chan struct{}),
+		settled:     make(chan struct{}),
 		network:     network,
 		emitter:     emitter,
 	}
@@ -60,18 +62,32 @@ func (sm *SessionManager) beginNegotiation(id peer.ID) bool {
 	return true
 }
 
-func (sm *SessionManager) endNegotiation(id peer.ID) {
+// endNegotiation pairs with a successful beginNegotiation once the handler returns.
+func (sm *SessionManager) endNegotiation() { sm.negotiators.Done() }
+
+// abandonNegotiation ends a negotiation that will never attach.
+func (sm *SessionManager) abandonNegotiation(id peer.ID) {
 	sm.mu.Lock()
+	sm.settleLocked(id)
+	sm.mu.Unlock()
+}
+
+// settleLocked runs under the same lock as attach, so a stream arriving in between never finds
+// the peer neither negotiating nor attached.
+func (sm *SessionManager) settleLocked(id peer.ID) {
 	if sm.negotiating[id]--; sm.negotiating[id] <= 0 {
 		delete(sm.negotiating, id)
 	}
-	sm.mu.Unlock()
-	sm.negotiators.Done()
+	if !sm.closing {
+		close(sm.settled)
+		sm.settled = make(chan struct{})
+	}
 }
 
 // attach starts hp's session and ends any session it displaces; during shutdown it stops hp instead.
 func (sm *SessionManager) attach(id peer.ID, hp *hostPeer) {
 	sm.mu.Lock()
+	sm.settleLocked(id)
 	if sm.closing {
 		sm.mu.Unlock()
 		hp.stop()
@@ -83,8 +99,6 @@ func (sm *SessionManager) attach(id peer.ID, hp *hostPeer) {
 		sm.emitter.Emit(Output{Action: DISCONNECT, SessionId: id})
 	}
 	sm.emitter.Emit(Output{Action: CONNECTED, SessionId: id, Addr: hp.addr, Tier: hp.tier})
-	close(sm.attached)
-	sm.attached = make(chan struct{})
 	sm.mu.Unlock()
 	if displaced != nil {
 		displaced.stop()
@@ -101,17 +115,18 @@ func (sm *SessionManager) detach(id peer.ID, hp *hostPeer) {
 	}
 }
 
-// A peer with no session gets Bye; one still negotiating (its punch may time out first) is reset to retry.
+// A peer still negotiating (its punch may time out first, or it is replacing its session) is reset
+// to retry; one with no session gets Bye.
 func (sm *SessionManager) adoptControl(id peer.ID, s ctrlStream) {
 	sm.mu.Lock()
 	hp := sm.peers[id]
 	pending := sm.negotiating[id] > 0
 	sm.mu.Unlock()
 	switch {
-	case hp != nil:
-		hp.link.adopt(s)
 	case pending:
 		_ = s.Reset()
+	case hp != nil:
+		hp.link.adopt(s)
 	default:
 		sendBye(s)
 	}
@@ -119,25 +134,26 @@ func (sm *SessionManager) adoptControl(id peer.ID, s ctrlStream) {
 
 // adoptData hands a client's floor data stream to its session. The client opens it as soon as its
 // own negotiation ends, which can be before the host's session attaches, so a stream from a peer
-// still negotiating waits for the attach rather than costing the client a reopen interval.
+// still negotiating waits for that negotiation rather than costing the client a reopen interval,
+// and is never handed to the session the negotiation is about to displace.
 func (sm *SessionManager) adoptData(id peer.ID, s dataStream) {
 	deadline := time.NewTimer(negotiateTimeout)
 	defer deadline.Stop()
 	for {
 		sm.mu.Lock()
-		hp, pending, closing, attached := sm.peers[id], sm.negotiating[id] > 0, sm.closing, sm.attached
+		hp, pending, closing, settled := sm.peers[id], sm.negotiating[id] > 0, sm.closing, sm.settled
 		sm.mu.Unlock()
 		switch {
 		case closing:
-		case hp != nil && hp.floor != nil:
-			hp.floor.adopt(s)
-			return
-		case hp == nil && pending:
+		case pending:
 			select {
-			case <-attached:
+			case <-settled:
 				continue
 			case <-deadline.C:
 			}
+		case hp != nil && hp.floor != nil:
+			hp.floor.adopt(s)
+			return
 		}
 		_ = s.Reset()
 		return
@@ -175,7 +191,7 @@ func (sm *SessionManager) Shutdown() {
 	sm.closing = true
 	peers := sm.peers
 	sm.peers = make(map[peer.ID]*hostPeer)
-	close(sm.attached)
+	close(sm.settled)
 	sm.mu.Unlock()
 
 	for id := range peers {
@@ -217,6 +233,7 @@ func (sm *SessionManager) servePeer(ctx context.Context, s network.Stream, p pla
 	}
 	stack, err := vnet.NewHost(p.pipe, string(ep.Network()))
 	if err != nil {
+		sm.abandonNegotiation(remote)
 		log.Printf("Session data plane for %s failed: %v", remote, err)
 		_ = s.Reset()
 		_ = p.close()

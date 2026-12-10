@@ -172,8 +172,7 @@ func startQUIC(ctx context.Context, substrate net.Conn, cfg quicConfig, dialing 
 	}
 	if state := conn.ConnectionState(); !state.SupportsDatagrams.Local || !state.SupportsDatagrams.Remote {
 		_ = conn.CloseWithError(closeCode, "datagrams unsupported")
-		_ = releaseQUIC(ln, tr, pc)
-		return nil, errors.New("quic: peer did not enable QUIC datagram support")
+		return nil, errors.Join(errors.New("quic: peer did not enable QUIC datagram support"), releaseQUIC(ln, tr, pc))
 	}
 	return &quicPipe{pc: pc, tr: tr, ln: ln, conn: conn}, nil
 }

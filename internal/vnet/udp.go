@@ -136,6 +136,11 @@ func (l *udpListener) closeIdle() {
 
 func (l *udpListener) Accept() (net.Conn, error) {
 	select {
+	case <-l.done:
+		return nil, net.ErrClosed
+	default:
+	}
+	select {
 	case f := <-l.accept:
 		return f, nil
 	case <-l.done:

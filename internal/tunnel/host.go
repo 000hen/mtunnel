@@ -84,16 +84,18 @@ func setSessionHandlers(ctx context.Context, h host.Host, env cascadeEnv, sessio
 			_ = s.Reset()
 			return
 		}
-		defer sessions.endNegotiation(remote)
+		defer sessions.endNegotiation()
 
 		p, err := env.negotiateHost(ctx, NewExchange(s), remote.String())
 		if err != nil {
 			log.Printf("Tier negotiation with %s failed: %v", remote, err)
 			if p.id != floor.id {
+				sessions.abandonNegotiation(remote)
 				_ = s.Reset()
 				return
 			}
 		}
+		logTierSelected(p.id)
 		// Protection isn't refcounted: a per-stream tag stops a displaced Unprotect stripping its replacement.
 		tag := sessionTag + "/" + s.ID()
 		h.ConnManager().Protect(remote, tag)

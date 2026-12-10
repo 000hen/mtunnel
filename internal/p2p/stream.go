@@ -82,7 +82,10 @@ func openDirectStream(ctx context.Context, h host.Host, target peer.ID, proto pr
 	h.Network().Notify(notify)
 	defer h.Network().StopNotify(notify)
 	if hasDirectConnection(h, target) {
-		directConnected <- struct{}{}
+		select {
+		case directConnected <- struct{}{}:
+		default:
+		}
 	}
 
 	if diagnostic {

@@ -31,8 +31,9 @@ type stack struct {
 	tnet *netstack.Net
 	pipe carrier.Pipe
 
-	pumps sync.WaitGroup
-	done  chan struct{}
+	pumps        sync.WaitGroup
+	inboundEnded chan struct{}
+	done         chan struct{}
 	// closing is closed before Close tears anything down, so the pump errors it causes go unreported.
 	closing   chan struct{}
 	doneOnce  sync.Once
@@ -48,7 +49,7 @@ func newStack(pipe carrier.Pipe, local netip.Addr) (*stack, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vnet: create netstack: %w", err)
 	}
-	return &stack{dev: dev, tnet: tnet, pipe: pipe, done: make(chan struct{}), closing: make(chan struct{})}, nil
+	return &stack{dev: dev, tnet: tnet, pipe: pipe, inboundEnded: make(chan struct{}), done: make(chan struct{}), closing: make(chan struct{})}, nil
 }
 
 // start runs only once every listener exists: a packet the stack sees first would be answered with a reset.
@@ -79,6 +80,7 @@ func (s *stack) outbound() {
 }
 
 func (s *stack) inbound() {
+	defer close(s.inboundEnded)
 	for {
 		packet, err := s.pipe.Recv()
 		if err != nil {
@@ -110,11 +112,14 @@ func (s *stack) stop(cause error) {
 func (s *stack) Done() <-chan struct{} { return s.done }
 
 // Close releases the pipe before the stack: a Send blocked on the pipe would otherwise stop
-// outbound from draining the stack while the stack's teardown waits on it.
+// outbound from draining the stack while the stack's teardown waits on it. inbound must be gone
+// before the device closes: a packet it injects can make netstack send a reply on the channel
+// the device's Close closes.
 func (s *stack) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.closing)
 		s.closeErr = s.pipe.Close()
+		<-s.inboundEnded
 		_ = s.dev.Close()
 		s.pumps.Wait()
 	})

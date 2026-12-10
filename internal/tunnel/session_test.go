@@ -217,7 +217,7 @@ func TestShutdownStopsSessionsBeforeWaiting(t *testing.T) {
 	sm.attach(id, wireGuardPeer(func() { close(release) }))
 	go func() {
 		<-release
-		sm.endNegotiation(id)
+		sm.endNegotiation()
 	}()
 
 	done := make(chan struct{})
@@ -310,7 +310,7 @@ func TestNegotiatorsRefusedAfterShutdown(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	sm.endNegotiation(id)
+	sm.endNegotiation()
 	select {
 	case <-waited:
 	case <-time.After(5 * time.Second):
@@ -364,5 +364,113 @@ func TestShutdownByesAndStopsEveryPeer(t *testing.T) {
 	}
 	if got := actions(ev.decoded(t)); !slices.Equal(got, []Action{CONNECTED, CONNECTED, DISCONNECT, DISCONNECT}) {
 		t.Errorf("emitted %v, want each session's CONNECTED and DISCONNECT", got)
+	}
+}
+
+func adoptDataAsync(sm *SessionManager, id peer.ID, s dataStream) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		sm.adoptData(id, s)
+		close(done)
+	}()
+	return done
+}
+
+func requireParked(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+		t.Fatal("adoptData returned instead of waiting on the negotiation in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func floorHolds(p *floorPipe, s dataStream) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cur != nil && p.cur.s == s
+}
+
+// TestAdoptDataWakesWhenNegotiationFails: a data stream parked on a negotiation that then
+// fails is reset at once, not held until the negotiate timeout.
+func TestAdoptDataWakesWhenNegotiationFails(t *testing.T) {
+	t.Parallel()
+	sm, _, _ := newTestManager(t)
+	id := testPeer(t)
+
+	if !sm.beginNegotiation(id) {
+		t.Fatal("beginNegotiation refused")
+	}
+	defer sm.endNegotiation()
+	stream := &floorStreamStub{}
+	done := adoptDataAsync(sm, id, stream)
+	requireParked(t, done)
+	sm.abandonNegotiation(id)
+
+	select {
+	case <-done:
+	case <-time.After(negotiateTimeout / 2):
+		t.Fatal("adoptData kept waiting after the negotiation failed")
+	}
+	if stream.resets != 1 {
+		t.Fatalf("stream reset %d times, want 1", stream.resets)
+	}
+}
+
+// TestAdoptDataWaitsForReplacementSession: while a peer negotiates a replacement, its data
+// stream belongs to the replacement, never to the session about to be displaced.
+func TestAdoptDataWaitsForReplacementSession(t *testing.T) {
+	t.Parallel()
+	sm, _, _ := newTestManager(t)
+	id := testPeer(t)
+
+	old := &hostPeer{link: newLink(nopStream{}), tier: carrier.Libp2p, floor: newFloorPipe(), stop: func() {}}
+	if !sm.beginNegotiation(id) {
+		t.Fatal("beginNegotiation refused")
+	}
+	defer sm.endNegotiation()
+	sm.attach(id, old)
+	if !sm.beginNegotiation(id) {
+		t.Fatal("beginNegotiation refused")
+	}
+	defer sm.endNegotiation()
+
+	stream := &floorStreamStub{}
+	done := adoptDataAsync(sm, id, stream)
+	requireParked(t, done)
+	replacement := &hostPeer{link: newLink(nopStream{}), tier: carrier.Libp2p, floor: newFloorPipe(), stop: func() {}}
+	sm.attach(id, replacement)
+
+	select {
+	case <-done:
+	case <-time.After(negotiateTimeout / 2):
+		t.Fatal("adoptData never handed the stream over")
+	}
+	if floorHolds(old.floor, stream) {
+		t.Fatal("stream went to the displaced session")
+	}
+	if !floorHolds(replacement.floor, stream) {
+		t.Fatal("stream did not reach the replacement session")
+	}
+}
+
+// TestControlReopenAfterRemoveGetsBye: a removed session may still be unwinding, but its peer
+// is no longer negotiating, so a control reopen must be told Bye rather than reset to retry.
+func TestControlReopenAfterRemoveGetsBye(t *testing.T) {
+	t.Parallel()
+	sm, _, _ := newTestManager(t)
+	id := testPeer(t)
+
+	if !sm.beginNegotiation(id) {
+		t.Fatal("beginNegotiation refused")
+	}
+	defer sm.endNegotiation()
+	sm.attach(id, wireGuardPeer(func() {}))
+	sm.Remove(id)
+
+	local, remote := streamPair(t)
+	sm.adoptControl(id, local)
+	if got := readAll(t, remote); got != byeFrame {
+		t.Fatalf("reopen after Remove received %s, want the Bye frame %s", got, byeFrame)
 	}
 }

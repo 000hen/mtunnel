@@ -67,6 +67,8 @@ func (p *floorPipe) reopen(ctx context.Context, open func(context.Context) (data
 				p.adopt(s)
 			} else if ctx.Err() != nil {
 				return
+			} else {
+				log.Printf("Failed to open floor data stream, retrying in %s: %v", reopenInterval, err)
 			}
 			// Paced even after a success: a host that accepts and drops the stream would otherwise spin us.
 			select {

@@ -24,7 +24,7 @@ func (tcpEndpoint) Listen(ctx context.Context, port int, dial Dialer) (*Listener
 }
 
 func (tcpEndpoint) Serve(ctx context.Context, conn net.Conn, port int) {
-	dialLocal(ctx, string(TCP), conn, port, func(virtual, local net.Conn) { pipe(virtual, local) })
+	dialLocal(ctx, string(TCP), conn, port, func(virtual, local net.Conn) { pipe(ctx, virtual, local) })
 }
 
 func acceptLocalConns(ctx context.Context, dial Dialer, ln net.Listener) {
@@ -56,14 +56,20 @@ func handleLocalConn(ctx context.Context, dial Dialer, conn net.Conn) {
 	defer virtual.Close()
 
 	log.Println("Opened tunnel connection")
-	pipe(virtual, conn)
+	pipe(ctx, virtual, conn)
 	log.Println("Closed tunnel connection")
 }
 
 // pipe half-closes each destination on EOF so the far end sees a clean close. Any error aborts
 // both sides instead: the surviving direction could otherwise block forever writing to a peer
-// that stopped reading because nothing drains it any more.
-func pipe(a, b io.ReadWriteCloser) {
+// that stopped reading because nothing drains it any more. Cancelling ctx aborts both too: after
+// a half-close, the other direction blocks reading a local conn that only closing releases.
+func pipe(ctx context.Context, a, b io.ReadWriteCloser) {
+	stop := context.AfterFunc(ctx, func() {
+		_ = a.Close()
+		_ = b.Close()
+	})
+	defer stop()
 	var wg sync.WaitGroup
 	wg.Go(func() { copyAndCloseWrite(a, b) })
 	wg.Go(func() { copyAndCloseWrite(b, a) })

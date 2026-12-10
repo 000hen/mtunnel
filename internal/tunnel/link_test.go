@@ -164,7 +164,7 @@ func TestHostDoesNotByeAPeerStillNegotiating(t *testing.T) {
 	if !sm.beginNegotiation(id) {
 		t.Fatal("beginNegotiation refused")
 	}
-	defer sm.endNegotiation(id)
+	defer sm.endNegotiation()
 	sm.adoptControl(id, local)
 	if got := readAll(t, remote); got == byeFrame {
 		t.Fatal("peer still negotiating received Bye, want a reset it can retry after")

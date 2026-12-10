@@ -177,7 +177,7 @@ func (e cascadeEnv) negotiateClient(ctx context.Context, s ctrlStream, target st
 	case errors.Is(err, errRungCommit):
 		return floor, fmt.Errorf("commit tunnel tier with %s: %w", target, err)
 	case required:
-		return floor, fmt.Errorf("tunnel mode %s forced but unavailable: %w", e.opts.P2P.TunnelMode, err)
+		return floor, fmt.Errorf("required tunnel tier %s unavailable: %w", cascade[0], err)
 	}
 	log.Printf("No tunnel tier above the floor came up with %s, using %s tier: %v", target, carrier.Libp2p, err)
 	return floor, nil
@@ -306,7 +306,6 @@ func (e cascadeEnv) serve(ctx context.Context, x *Exchange, punched punchResult,
 			a, err = x.ReceiveAttempt(ctx)
 			continue
 		}
-		logTierSelected(a.Tier)
 
 		var next Attempt
 		next, err = x.ReceiveAttempt(ctx)
