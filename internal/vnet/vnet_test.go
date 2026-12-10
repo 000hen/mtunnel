@@ -340,6 +340,38 @@ func TestFlowRemoveChecksIdentity(t *testing.T) {
 	}
 }
 
+// TestHandedOutFlowIsNotReaped: a datagram arriving for a flow the reaper is about to expire
+// must keep that flow alive, or the first request after an idle spell loses its response.
+func TestHandedOutFlowIsNotReaped(t *testing.T) {
+	t.Parallel()
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	l := newUDPListener(conn)
+	t.Cleanup(func() { _ = l.Close() })
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000}
+
+	f, _ := l.flow(addr)
+	f.lastActivity.Store(0)
+	if again, isNew := l.flow(addr); isNew || again != f {
+		t.Fatal("an existing flow was not handed out again")
+	}
+	l.closeIdle()
+
+	select {
+	case <-f.done:
+		t.Fatal("reaper closed a flow that was just handed a datagram")
+	default:
+	}
+	l.mu.Lock()
+	registered := l.flows[addr.String()]
+	l.mu.Unlock()
+	if registered != f {
+		t.Fatal("reaper removed a flow that was just handed a datagram")
+	}
+}
+
 // TestDoneFollowsPipe: a pipe that dies under a session ends its data plane visibly
 // rather than leaving virtual connections that can never carry a byte.
 func TestDoneFollowsPipe(t *testing.T) {

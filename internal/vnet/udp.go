@@ -68,7 +68,6 @@ func (l *udpListener) read() {
 				continue
 			}
 		}
-		f.touch()
 		select {
 		case f.in <- append([]byte(nil), buf[:n]...):
 		default:
@@ -76,11 +75,14 @@ func (l *udpListener) read() {
 	}
 }
 
+// flow touches under the lock the reaper checks under, so a flow handed out here is never reaped
+// before its datagram is queued.
 func (l *udpListener) flow(addr net.Addr) (*udpFlow, bool) {
 	key := addr.String()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if f, ok := l.flows[key]; ok {
+		f.touch()
 		return f, false
 	}
 	if l.closed {
@@ -119,15 +121,16 @@ func (l *udpListener) closeIdle() {
 	cutoff := time.Now().Add(-flowIdleTimeout).UnixNano()
 	l.mu.Lock()
 	var idle []*udpFlow
-	for _, f := range l.flows {
+	for key, f := range l.flows {
 		if f.lastActivity.Load() < cutoff {
+			delete(l.flows, key)
 			idle = append(idle, f)
 		}
 	}
 	l.mu.Unlock()
 	for _, f := range idle {
 		log.Printf("Closing idle UDP flow for %s", f.addr)
-		_ = f.Close()
+		f.shut()
 	}
 }
 
