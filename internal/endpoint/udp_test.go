@@ -1,173 +1,240 @@
 package endpoint
 
 import (
-	"bytes"
 	"context"
-	"encoding/hex"
-	"errors"
-	"io"
 	"net"
-	"sync"
-	"sync/atomic"
 	"testing"
+	"time"
 )
 
-func TestDatagramRoundTrip(t *testing.T) {
-	cases := map[string][]byte{
-		"empty":    {},
-		"small":    []byte("hello udp"),
-		"max size": bytes.Repeat([]byte{0xAB}, maxDatagramSize),
-	}
+const testTimeout = 5 * time.Second
 
-	for name, payload := range cases {
-		t.Run(name, func(t *testing.T) {
-			var buf bytes.Buffer
-			if err := writeDatagram(&buf, payload); err != nil {
-				t.Fatalf("writeDatagram: %v", err)
-			}
-
-			out := make([]byte, maxDatagramSize)
-			n, err := readDatagram(&buf, out)
-			if err != nil {
-				t.Fatalf("readDatagram: %v", err)
-			}
-			if !bytes.Equal(out[:n], payload) {
-				t.Fatalf("round trip mismatch: got %d bytes, want %d", n, len(payload))
-			}
-			if buf.Len() != 0 {
-				t.Fatalf("expected stream fully consumed, %d bytes left", buf.Len())
-			}
-		})
+func newFlowListener(t *testing.T) *flowListener {
+	t.Helper()
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
 	}
+	l := NewFlowListener(conn).(*flowListener)
+	t.Cleanup(func() { _ = l.Close() })
+	return l
 }
 
-func TestDatagramFramingPreservesBoundaries(t *testing.T) {
-	payloads := [][]byte{[]byte("first"), {}, []byte("third datagram"), {0x00, 0x01, 0x02}}
-
-	var buf bytes.Buffer
-	for _, p := range payloads {
-		if err := writeDatagram(&buf, p); err != nil {
-			t.Fatalf("writeDatagram: %v", err)
-		}
-	}
-
-	out := make([]byte, maxDatagramSize)
-	for i, want := range payloads {
-		n, err := readDatagram(&buf, out)
-		if err != nil {
-			t.Fatalf("readDatagram #%d: %v", i, err)
-		}
-		if !bytes.Equal(out[:n], want) {
-			t.Fatalf("datagram #%d mismatch: got %q, want %q", i, out[:n], want)
-		}
-	}
+func registered(l *flowListener, addr net.Addr) *flow {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.flows[addr.String()]
 }
 
-func TestWriteDatagramTooLarge(t *testing.T) {
-	var buf bytes.Buffer
-	if err := writeDatagram(&buf, make([]byte, maxDatagramSize+1)); err == nil {
-		t.Fatal("expected error for oversized datagram, got nil")
-	}
-	if buf.Len() != 0 {
-		t.Fatalf("expected nothing written on error, got %d bytes", buf.Len())
-	}
-}
-
-func TestReadDatagramShortBuffer(t *testing.T) {
-	var buf bytes.Buffer
-	if err := writeDatagram(&buf, []byte("0123456789")); err != nil {
-		t.Fatalf("writeDatagram: %v", err)
-	}
-
-	if _, err := readDatagram(&buf, make([]byte, 5)); err == nil {
-		t.Fatal("expected error reading into undersized buffer, got nil")
-	}
-}
-
-func TestReadDatagramTruncatedStream(t *testing.T) {
-	// A 2-byte header announcing 10 bytes, but only 3 bytes of payload follow.
-	truncated := []byte{0x00, 0x0A, 0x01, 0x02, 0x03}
-
-	_, err := readDatagram(bytes.NewReader(truncated), make([]byte, maxDatagramSize))
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("expected io.ErrUnexpectedEOF, got %v", err)
-	}
-}
-
-type fakeStream struct {
-	once   sync.Once
-	done   chan struct{}
-	resets atomic.Int32
-}
-
-func newFakeStream() *fakeStream { return &fakeStream{done: make(chan struct{})} }
-
-func (s *fakeStream) Read([]byte) (int, error)    { <-s.done; return 0, io.EOF }
-func (s *fakeStream) Write(p []byte) (int, error) { return len(p), nil }
-func (s *fakeStream) Close() error                { s.once.Do(func() { close(s.done) }); return nil }
-func (s *fakeStream) Reset() error                { s.resets.Add(1); return s.Close() }
-
-type fakeOpener struct{ streams chan *fakeStream }
-
-func (o fakeOpener) OpenStream(context.Context) (Stream, error) {
-	s := newFakeStream()
-	o.streams <- s
-	return s, nil
-}
-
-// TestFlowRemoveChecksIdentity is the ABA hazard: a reaped flow's reverse pump
-// removes it late, after a new flow was registered under the same source address.
-// Keyed on the address alone, that stale remove would kill the live replacement.
+// TestFlowRemoveChecksIdentity is the ABA hazard: a reaped flow's late Close runs after
+// a new flow registered under the same address, and must not evict it.
 func TestFlowRemoveChecksIdentity(t *testing.T) {
 	t.Parallel()
-
-	opener := fakeOpener{streams: make(chan *fakeStream, 2)}
-	table := newFlowTable(opener, nil)
-	t.Cleanup(table.closeAll)
+	l := newFlowListener(t)
 	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000}
-	ctx := context.Background()
 
-	stale, err := table.get(ctx, addr)
-	if err != nil {
-		t.Fatalf("get: %v", err)
-	}
+	stale, _ := l.flow(addr)
 	stale.lastActivity.Store(0)
-	table.removeIdle()
-
-	live, err := table.get(ctx, addr)
-	if err != nil {
-		t.Fatalf("get after reap: %v", err)
-	}
-	<-opener.streams
-	liveStream := <-opener.streams
-	t.Cleanup(func() { _ = liveStream.Close() })
-	if live == stale {
+	l.closeIdle()
+	live, isNew := l.flow(addr)
+	if !isNew || live == stale {
 		t.Fatal("reaped flow was handed out again")
 	}
+	_ = stale.Close()
 
-	table.remove(stale)
-
-	table.mu.Lock()
-	registered := table.flows[addr.String()]
-	table.mu.Unlock()
-	if registered != live {
-		t.Fatal("stale remove evicted the live flow")
-	}
-	if liveStream.resets.Load() != 0 {
-		t.Fatal("stale remove reset the live flow's stream")
+	if registered(l, addr) != live {
+		t.Fatal("stale Close evicted the live flow")
 	}
 }
 
-// TestDatagramFrameIsPinned fixes the UDP framing: a 2-byte big-endian length
-// prefix and the payload, written as one call.
-func TestDatagramFrameIsPinned(t *testing.T) {
+// TestHandedOutFlowIsNotReaped: a datagram arriving for a flow the reaper is about to expire
+// must keep that flow alive, or the first request after an idle spell loses its response.
+func TestHandedOutFlowIsNotReaped(t *testing.T) {
+	t.Parallel()
+	l := newFlowListener(t)
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000}
+
+	f, _ := l.flow(addr)
+	f.lastActivity.Store(0)
+	if again, isNew := l.flow(addr); isNew || again != f {
+		t.Fatal("an existing flow was not handed out again")
+	}
+	l.closeIdle()
+
+	select {
+	case <-f.done:
+		t.Fatal("reaper closed a flow that was just handed a datagram")
+	default:
+	}
+	if registered(l, addr) != f {
+		t.Fatal("reaper removed a flow that was just handed a datagram")
+	}
+}
+
+// TestAcceptAfterCloseRefusesQueuedFlow: a flow still queued when the listener closes is
+// already shut, so handing it out would only start a forward that fails at once.
+func TestAcceptAfterCloseRefusesQueuedFlow(t *testing.T) {
+	t.Parallel()
+	l := newFlowListener(t)
+	f, _ := l.flow(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4000})
+	l.accept <- f
+	_ = l.Close()
+
+	for range 20 {
+		if c, err := l.Accept(); err == nil {
+			t.Fatalf("Accept after Close returned flow %s", c.RemoteAddr())
+		}
+	}
+}
+
+func sendFrom(t *testing.T, to net.Addr, payload string) net.PacketConn {
+	t.Helper()
+	src, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = src.Close() })
+	if _, err := src.WriteTo([]byte(payload), to); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	return src
+}
+
+func listenUDPLocal(t *testing.T, ctx context.Context, dial Dialer) *Listener {
+	t.Helper()
+	ln, err := endpoints[UDP].Listen(ctx, 0, dial)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	served := make(chan struct{})
+	go func() { ln.Serve(); close(served) }()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		select {
+		case <-served:
+		case <-time.After(testTimeout):
+			t.Error("Serve did not return after Close")
+		}
+	})
+	return ln
+}
+
+// TestUDPListenCarriesEachFlow: each local source address gets its own virtual conn, and
+// replies come back to the address that sent.
+func TestUDPListenCarriesEachFlow(t *testing.T) {
+	t.Parallel()
+	dial := func(context.Context) (net.Conn, error) {
+		virtual, far := net.Pipe()
+		go func() {
+			defer far.Close()
+			buf := make([]byte, maxDatagramSize)
+			for {
+				n, err := far.Read(buf)
+				if err != nil {
+					return
+				}
+				if _, err := far.Write(append([]byte("echo "), buf[:n]...)); err != nil {
+					return
+				}
+			}
+		}()
+		return virtual, nil
+	}
+	ln := listenUDPLocal(t, t.Context(), dial)
+
+	for _, name := range []string{"a", "b"} {
+		src := sendFrom(t, ln.Addr, name)
+		_ = src.SetReadDeadline(time.Now().Add(testTimeout))
+		buf := make([]byte, 64)
+		n, _, err := src.ReadFrom(buf)
+		if err != nil || string(buf[:n]) != "echo "+name {
+			t.Fatalf("flow %s got %q, %v", name, buf[:n], err)
+		}
+	}
+}
+
+// TestUDPListenDoesNotWaitForDial: the read loop is the only reader of the local socket,
+// so a dial stalled by a pipe outage must not stall another flow's.
+func TestUDPListenDoesNotWaitForDial(t *testing.T) {
+	t.Parallel()
+	dialing := make(chan struct{}, 2)
+	dial := func(ctx context.Context) (net.Conn, error) {
+		dialing <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ln := listenUDPLocal(t, ctx, dial)
+
+	sendFrom(t, ln.Addr, "first")
+	sendFrom(t, ln.Addr, "second")
+	for range 2 {
+		select {
+		case <-dialing:
+		case <-time.After(testTimeout):
+			t.Fatal("a pending dial held up the next flow")
+		}
+	}
+}
+
+// TestUDPListenCancelsPendingDial: shutdown must not wait out a dial that may never finish;
+// the session's ctx is what releases it.
+func TestUDPListenCancelsPendingDial(t *testing.T) {
+	t.Parallel()
+	dialing := make(chan struct{}, 1)
+	dial := func(ctx context.Context) (net.Conn, error) {
+		dialing <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	ln, err := endpoints[UDP].Listen(ctx, 0, dial)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	served := make(chan struct{})
+	go func() { ln.Serve(); close(served) }()
+	sendFrom(t, ln.Addr, "hi")
+	select {
+	case <-dialing:
+	case <-time.After(testTimeout):
+		t.Fatal("flow never dialed")
+	}
+
+	cancel()
+	_ = ln.Close()
+	select {
+	case <-served:
+	case <-time.After(testTimeout):
+		t.Fatal("Serve waited for a pending dial")
+	}
+}
+
+// TestUDPServeReachesIPv4OnlyService: localhost resolves to ::1 first, and a UDP dial
+// cannot fall back the way TCP does, so the host must dial IPv4 or the service gets nothing.
+func TestUDPServeReachesIPv4OnlyService(t *testing.T) {
 	t.Parallel()
 
-	var buf bytes.Buffer
-	if err := writeDatagram(&buf, []byte("hello")); err != nil {
-		t.Fatalf("writeDatagram: %v", err)
+	service, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
 	}
-	if got, want := hex.EncodeToString(buf.Bytes()), "000568656c6c6f"; got != want {
-		t.Fatalf("frame = %s, want %s", got, want)
+	t.Cleanup(func() { _ = service.Close() })
+	port := service.LocalAddr().(*net.UDPAddr).Port
+
+	tunnelSide, hostSide := net.Pipe()
+	t.Cleanup(func() { _ = tunnelSide.Close() })
+	go endpoints[UDP].Serve(context.Background(), hostSide, port)
+	go func() { _, _ = tunnelSide.Write([]byte("ping")) }()
+
+	_ = service.SetReadDeadline(time.Now().Add(testTimeout))
+	buf := make([]byte, 64)
+	n, _, err := service.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("IPv4-only service received nothing: %v", err)
+	}
+	if string(buf[:n]) != "ping" {
+		t.Fatalf("service received %q, want ping", buf[:n])
 	}
 }

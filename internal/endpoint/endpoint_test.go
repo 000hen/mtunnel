@@ -1,6 +1,7 @@
 package endpoint
 
 import (
+	"context"
 	"io"
 	"net"
 	"testing"
@@ -45,14 +46,6 @@ func TestParse(t *testing.T) {
 	}
 }
 
-func TestNetworkDatagram(t *testing.T) {
-	t.Parallel()
-
-	if !UDP.Datagram() || TCP.Datagram() || Network("").Datagram() {
-		t.Error("only UDP may report as a datagram network")
-	}
-}
-
 func TestListenerPortResolvesZero(t *testing.T) {
 	t.Parallel()
 
@@ -89,25 +82,17 @@ func TestServeDialsLocalService(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				ep.Serve(t.Context(), ConnStream{Conn: tunnelEnd}, port)
+				ep.Serve(t.Context(), tunnelEnd, port)
 			}()
 
+			// net.Pipe matches each Write to a Read, so it keeps datagram boundaries as a
+			// virtual UDP conn does.
 			payload := []byte("ping")
-			if network == UDP {
-				err = writeDatagram(appEnd, payload)
-			} else {
-				_, err = appEnd.Write(payload)
-			}
-			if err != nil {
+			if _, err := appEnd.Write(payload); err != nil {
 				t.Fatalf("write: %v", err)
 			}
 			got := make([]byte, maxDatagramSize)
-			var n int
-			if network == UDP {
-				n, err = readDatagram(appEnd, got)
-			} else {
-				n, err = io.ReadFull(appEnd, got[:len(payload)])
-			}
+			n, err := io.ReadAtLeast(appEnd, got, len(payload))
 			if err != nil || string(got[:n]) != "ping" {
 				t.Fatalf("echo = %q, %v", got[:n], err)
 			}
@@ -158,4 +143,55 @@ func startEcho(t *testing.T, network Network) int {
 		}
 	}()
 	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func tcpPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	dialed, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	accepted, err := ln.Accept()
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	t.Cleanup(func() { _ = dialed.Close(); _ = accepted.Close() })
+	return dialed.(*net.TCPConn), accepted.(*net.TCPConn)
+}
+
+// TestPipeAbortsOnCancelAfterHalfClose: once one side half-closed, the other direction blocks
+// reading a local conn that only closing releases, so session teardown must close it.
+func TestPipeAbortsOnCancelAfterHalfClose(t *testing.T) {
+	t.Parallel()
+	virtual, peer := tcpPair(t)
+	local, _ := tcpPair(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		pipe(ctx, virtual, local, copyAndCloseWrite)
+		close(done)
+	}()
+
+	if err := peer.CloseWrite(); err != nil {
+		t.Fatalf("half-close: %v", err)
+	}
+	select {
+	case <-done:
+		t.Fatal("pipe returned while the local side was still open")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pipe kept blocking after its context was cancelled")
+	}
 }

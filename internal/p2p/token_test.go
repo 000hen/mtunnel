@@ -6,6 +6,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -64,23 +65,12 @@ func TestTokenRoundTrip(t *testing.T) {
 
 	id := randPeerID(t)
 
-	var wgKey [32]byte
-	for i := range wgKey {
-		wgKey[i] = byte(i)
-	}
-
 	tests := []struct {
 		name  string
 		token Token
 	}{
-		{
-			name:  "tcp with wireguard key",
-			token: Token{Network: endpoint.TCP, ID: id, WireGuardPubKey: wgKey},
-		},
-		{
-			name:  "udp with zero key",
-			token: Token{Network: endpoint.UDP, ID: id},
-		},
+		{name: "tcp", token: Token{Network: endpoint.TCP, ID: id}},
+		{name: "udp", token: Token{Network: endpoint.UDP, ID: id}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -102,9 +92,6 @@ func TestTokenRoundTrip(t *testing.T) {
 			if got.ID != tt.token.ID {
 				t.Errorf("ID = %s, want %s", got.ID, tt.token.ID)
 			}
-			if got.WireGuardPubKey != tt.token.WireGuardPubKey {
-				t.Errorf("WireGuardPubKey = %x, want %x", got.WireGuardPubKey, tt.token.WireGuardPubKey)
-			}
 		})
 	}
 }
@@ -120,10 +107,7 @@ func TestEncodeStampsCurrentVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
-	got, err := decodeToken(encoded)
-	if err != nil {
-		t.Fatalf("decodeToken: %v", err)
-	}
+	got := decodeUnchecked(t, encoded)
 	if got.Version != TokenVersionCurrent {
 		t.Errorf("encoded version = %d, want %d", got.Version, TokenVersionCurrent)
 	}
@@ -145,10 +129,7 @@ func TestDecodeTokenRejectsLegacyToken(t *testing.T) {
 
 	// The encoding half still succeeds, and reports the legacy version rather than
 	// an error: "unversioned" is a value, and the judgement is separate.
-	decoded, err := decodeToken(encoded)
-	if err != nil {
-		t.Fatalf("decodeToken: %v", err)
-	}
+	decoded := decodeUnchecked(t, encoded)
 	if decoded.Version != TokenVersionLegacy {
 		t.Errorf("Version = %d, want %d", decoded.Version, TokenVersionLegacy)
 	}
@@ -243,16 +224,11 @@ func TestDecodeTokenRejectsUnreadableInput(t *testing.T) {
 
 const (
 	pinnedPeerID   = "12D3KooWGRUMDGgZgHqZzHqf4dcNBHKPHqXhz9YsHKGHwHhkYFHb"
-	pinnedTCPToken = "R38DAQEFVG9rZW4B/4AAAQQBB1ZlcnNpb24BBgABB05ldHdvcmsBDAABAklEAf+CAAEPV2lyZUd1YXJkUHViS2V5Af+EAAAADv+BBgEBAklEAf+CAAAAGf+DAQEBCVszMl11aW50OAH/hAABBgFAAABU/4ABAQEDdGNwASYAJAgBEiBiJHArzjlnpmFB78JPi+f36k00yLs02MCnt32yUloSQgEgAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8A"
-	pinnedUDPToken = "R38DAQEFVG9rZW4B/4AAAQQBB1ZlcnNpb24BBgABB05ldHdvcmsBDAABAklEAf+CAAEPV2lyZUd1YXJkUHViS2V5Af+EAAAADv+BBgEBAklEAf+CAAAAGf+DAQEBCVszMl11aW50OAH/hAABBgFAAABU/4ABAQEDdWRwASYAJAgBEiBiJHArzjlnpmFB78JPi+f36k00yLs02MCnt32yUloSQgEgAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8A"
+	pinnedTCPToken = "Mn8DAQEFVG9rZW4B/4AAAQMBB1ZlcnNpb24BBgABB05ldHdvcmsBDAABAklEAf+CAAAADv+BBgEBAklEAf+CAAAAMv+AAQIBA3RjcAEmACQIARIgYiRwK845Z6ZhQe/CT4vn9+pNNMi7NNjAp7d9slJaEkIA"
+	// generation2TCPToken is what a generation 2 build wrote for the same peer: version 1, with a WireGuard key.
+	generation2TCPToken = "R38DAQEFVG9rZW4B/4AAAQQBB1ZlcnNpb24BBgABB05ldHdvcmsBDAABAklEAf+CAAEPV2lyZUd1YXJkUHViS2V5Af+EAAAADv+BBgEBAklEAf+CAAAAGf+DAQEBCVszMl11aW50OAH/hAABBgFAAABU/4ABAQEDdGNwASYAJAgBEiBiJHArzjlnpmFB78JPi+f36k00yLs02MCnt32yUloSQgEgAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8A"
+	pinnedUDPToken      = "Mn8DAQEFVG9rZW4B/4AAAQMBB1ZlcnNpb24BBgABB05ldHdvcmsBDAABAklEAf+CAAAADv+BBgEBAklEAf+CAAAAMv+AAQIBA3VkcAEmACQIARIgYiRwK845Z6ZhQe/CT4vn9+pNNMi7NNjAp7d9slJaEkIA"
 )
-
-func pinnedKey() (key [32]byte) {
-	for i := range key {
-		key[i] = byte(i)
-	}
-	return key
-}
 
 // gob allocates wire type IDs process-wide on first use, so a token encoded after
 // another gob type (the shadow tokens above) carries different IDs. Encoding at
@@ -264,7 +240,7 @@ var pinnedEncodings = func() map[endpoint.Network]string {
 	}
 	out := make(map[endpoint.Network]string)
 	for _, network := range []endpoint.Network{endpoint.TCP, endpoint.UDP} {
-		encoded, err := Token{Network: network, ID: id, WireGuardPubKey: pinnedKey()}.Encode()
+		encoded, err := Token{Network: network, ID: id}.Encode()
 		if err != nil {
 			panic(err)
 		}
@@ -272,6 +248,21 @@ var pinnedEncodings = func() map[endpoint.Network]string {
 	}
 	return out
 }()
+
+// TestDecodeTokenRejectsGeneration2Token: an operator holding a token from the previous
+// generation must be told which build made it, not sent to a protocol nobody serves.
+func TestDecodeTokenRejectsGeneration2Token(t *testing.T) {
+	t.Parallel()
+
+	decoded := decodeUnchecked(t, generation2TCPToken)
+	if decoded.Version != TokenVersionGeneration2 {
+		t.Errorf("Version = %d, want %d", decoded.Version, TokenVersionGeneration2)
+	}
+	_, err := DecodeToken(generation2TCPToken)
+	if !errors.Is(err, ErrTokenVersionUnsupported) || !strings.Contains(err.Error(), "generation 2") {
+		t.Fatalf("DecodeToken error = %v, want an unsupported-version error naming generation 2", err)
+	}
+}
 
 // TestTokenEncodingIsPinned fixes the exact bytes a token encodes to. Every token
 // already handed to an operator has to keep decoding, so a change here is a wire
@@ -302,7 +293,7 @@ func TestTokenEncodingIsPinned(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DecodeToken(golden): %v", err)
 			}
-			want := Token{Version: TokenVersionCurrent, Network: tt.network, ID: id, WireGuardPubKey: pinnedKey()}
+			want := Token{Version: TokenVersionCurrent, Network: tt.network, ID: id}
 			if decoded != want {
 				t.Errorf("DecodeToken(golden) = %+v, want %+v", decoded, want)
 			}
@@ -310,110 +301,109 @@ func TestTokenEncodingIsPinned(t *testing.T) {
 	}
 }
 
-// Generation 1's protocol IDs, kept here as literals because that is precisely the
-// point: they are not constants this build has any other use for, and the test is
+// Earlier generations' protocol IDs, kept here as literals because that is precisely
+// the point: they are not constants this build has any other use for, and the test is
 // that nothing in it collides with them.
-const (
-	gen1Data      protocol.ID = "/mtunnel/1.0.0"
-	gen1Negotiate protocol.ID = "/mtunnel/negotiate/1.0.0"
-)
+var earlierProtocols = []protocol.ID{
+	"/mtunnel/1.0.0",
+	"/mtunnel/negotiate/1.0.0",
+	"/mtunnel/2.0.0",
+	"/mtunnel/negotiate/2.0.0",
+	"/mtunnel/control/2.0.0",
+}
 
-// TestProtocolsDoNotCollideWithGeneration1 is the regression test for why this
-// generation exists at all. The two builds cannot interoperate - the token, the
-// negotiate exchange, and the tier cascade have all moved - so they must not meet
-// on a shared protocol ID and half-negotiate before failing somewhere that says
-// nothing about the cause. A peer finding nothing registered fails immediately,
+// TestProtocolsDoNotCollideWithEarlierGenerations is the regression test for why each
+// generation exists at all. Builds of different generations cannot interoperate, so they
+// must not meet on a shared protocol ID and half-negotiate before failing somewhere that
+// says nothing about the cause. A peer finding nothing registered fails immediately,
 // which is the diagnosable outcome.
-func TestProtocolsDoNotCollideWithGeneration1(t *testing.T) {
+func TestProtocolsDoNotCollideWithEarlierGenerations(t *testing.T) {
 	t.Parallel()
 
-	current := CurrentProtocols()
-	if current.Data == gen1Data {
-		t.Errorf("data protocol %q is generation 1's", current.Data)
+	ids := []protocol.ID{DataProtocolID, NegotiateProtocolID, ControlProtocolID}
+	for _, id := range ids {
+		if slices.Contains(earlierProtocols, id) {
+			t.Errorf("protocol %q belongs to an earlier generation", id)
+		}
 	}
-	if current.Negotiate == gen1Negotiate {
-		t.Errorf("negotiate protocol %q is generation 1's", current.Negotiate)
-	}
-	if current.Data == current.Negotiate || current.Data == current.Control || current.Negotiate == current.Control {
-		t.Errorf("protocol IDs are not distinct: %+v", current)
+	if DataProtocolID == NegotiateProtocolID || DataProtocolID == ControlProtocolID || NegotiateProtocolID == ControlProtocolID {
+		t.Errorf("protocol IDs are not distinct: %v", ids)
 	}
 
 	// The IDs and the generation constant are written independently, so the check
 	// is that they still agree - a bumped constant with an unbumped ID would put
-	// this build back on generation 1's channel.
+	// this build back on an earlier generation's channel.
 	version := fmt.Sprintf("/%d.0.0", ProtocolGeneration)
-	for _, id := range []protocol.ID{current.Data, current.Negotiate, current.Control} {
+	for _, id := range ids {
 		if !strings.HasSuffix(string(id), version) {
 			t.Errorf("protocol %q does not carry generation %d", id, ProtocolGeneration)
 		}
 	}
 }
 
-func TestProtocolsFor(t *testing.T) {
+func TestCheckVersion(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name    string
 		version TokenVersion
-		want    Protocols
 		wantErr bool
 	}{
-		{
-			name:    "current",
-			version: TokenVersionCurrent,
-			want:    CurrentProtocols(),
-		},
-		{
-			// The unversioned original. It is an error rather than a fallback to
-			// /mtunnel/1.0.0 because this build cannot speak that generation, only
-			// name it.
-			name:    "legacy is unsupported",
-			version: TokenVersionLegacy,
-			wantErr: true,
-		},
-		{
-			name:    "future is unsupported",
-			version: TokenVersionCurrent + 1,
-			wantErr: true,
-		},
+		{name: "current", version: TokenVersionCurrent},
+		// The unversioned original. It is an error rather than a fallback to
+		// /mtunnel/1.0.0 because this build cannot speak that generation, only name it.
+		{name: "legacy is unsupported", version: TokenVersionLegacy, wantErr: true},
+		{name: "generation 2 is unsupported", version: TokenVersionGeneration2, wantErr: true},
+		{name: "future is unsupported", version: TokenVersionCurrent + 1, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := ProtocolsFor(tt.version)
-			if tt.wantErr {
-				if !errors.Is(err, ErrTokenVersionUnsupported) {
-					t.Fatalf("error = %v, want it to wrap ErrTokenVersionUnsupported", err)
-				}
-				if got != (Protocols{}) {
-					t.Errorf("protocols = %+v, want the zero value alongside an error", got)
-				}
-				return
+			err := checkVersion(tt.version)
+			if tt.wantErr && !errors.Is(err, ErrTokenVersionUnsupported) {
+				t.Fatalf("error = %v, want it to wrap ErrTokenVersionUnsupported", err)
 			}
-			if err != nil {
-				t.Fatalf("ProtocolsFor(%d): %v", tt.version, err)
-			}
-			if got != tt.want {
-				t.Errorf("protocols = %+v, want %+v", got, tt.want)
+			if !tt.wantErr && err != nil {
+				t.Fatalf("checkVersion(%d): %v", tt.version, err)
 			}
 		})
 	}
 }
 
-// TestProtocolsForNamesBothSides checks the errors are actionable rather than
+// TestCheckVersionNamesBothSides checks the errors are actionable rather than
 // merely correct: each names which side is behind, since the operator's next move
 // differs entirely between the two.
-func TestProtocolsForNamesBothSides(t *testing.T) {
+func TestCheckVersionNamesBothSides(t *testing.T) {
 	t.Parallel()
 
-	_, err := ProtocolsFor(TokenVersionLegacy)
-	if err == nil || !strings.Contains(err.Error(), "upgrade the host") {
-		t.Errorf("legacy error = %v, want it to name the host as the side to upgrade", err)
+	for _, v := range []TokenVersion{TokenVersionLegacy, TokenVersionGeneration2} {
+		err := checkVersion(v)
+		if err == nil || !strings.Contains(err.Error(), "upgrade the host") {
+			t.Errorf("version %d error = %v, want it to name the host as the side to upgrade", v, err)
+		}
+	}
+	err := checkVersion(TokenVersionGeneration2)
+	if err == nil || !strings.Contains(err.Error(), "generation 2") {
+		t.Errorf("generation 2 error = %v, want it to name the generation that produced the token", err)
 	}
 
-	_, err = ProtocolsFor(TokenVersionCurrent + 1)
+	err = checkVersion(TokenVersionCurrent + 1)
 	if err == nil || !strings.Contains(err.Error(), "upgrade the client") {
 		t.Errorf("future error = %v, want it to name the client as the side to upgrade", err)
 	}
+}
+
+// decodeUnchecked decodes a token without DecodeToken's version check.
+func decodeUnchecked(t *testing.T, encoded string) Token {
+	t.Helper()
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("decode base64: %v", err)
+	}
+	var token Token
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&token); err != nil {
+		t.Fatalf("decode gob: %v", err)
+	}
+	return token
 }

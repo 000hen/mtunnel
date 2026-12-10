@@ -1,22 +1,11 @@
-// Package carrier runs data planes over a punched substrate; it never imports libp2p, nat or tunnel.
+// Package carrier turns a punched substrate into a packet pipe; it never imports libp2p, nat, vnet or tunnel.
 package carrier
 
 import (
 	"context"
-	"crypto/ecdh"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"errors"
 	"fmt"
-	"math/big"
 	"net"
 	"time"
-
-	"mtunnel-libp2p/internal/endpoint"
 )
 
 type ID string
@@ -31,29 +20,28 @@ const (
 // DefaultHandshakeTimeout covers one of wireguard-go's 5s handshake retransmits.
 const DefaultHandshakeTimeout = 6 * time.Second
 
-const closeGrace = time.Second
+// SessionMTU is the netstack MTU of every session, whatever pipe carries it: no larger than the
+// smallest pipe's MTU, so a pipe could be swapped under a live netstack without renegotiating.
+const SessionMTU = 1200
 
-// ErrSubstrateAbandoned means a teardown closed the shared substrate, so no later carrier can run.
-var ErrSubstrateAbandoned = errors.New("carrier: substrate abandoned")
+// Pipe carries whole IP packets between the two session netstacks. Delivery is unreliable: a
+// packet may be dropped, never split or merged. Send does not retain its argument. An error
+// from Send or Recv means the pipe is closed or dead; Close is idempotent.
+type Pipe interface {
+	Send(packet []byte) error
+	Recv() ([]byte, error)
+	Close() error
+}
 
-// All rungs share one substrate: Link.Close must leave it usable, zero read deadline restored.
+// Dial and Serve take ownership of substrate: the pipe's Close closes it, and a failure leaves
+// no reader on it. Each carrier generates its own credential, nothing persisted; negotiation
+// carries it to the peer over the Noise-authenticated stream and hands the peer's back as
+// peerCredential, which may be empty or malformed and must be refused rather than used.
 type Carrier interface {
 	ID() ID
-	Dial(ctx context.Context, substrate net.Conn, p Peer) (Link, error)
-	Serve(ctx context.Context, substrate net.Conn, p Peer) (Link, error)
-}
-
-// Link is a live carrier. Dial sets Opener, Serve sets Acceptor, Close is never nil.
-type Link struct {
-	Opener   endpoint.Opener
-	Acceptor endpoint.Acceptor
-	Close    func() error
-}
-
-type Peer struct {
-	Datagram        bool
-	WireGuardKey    [32]byte
-	QUICFingerprint [32]byte
+	Credential() []byte
+	Dial(ctx context.Context, substrate net.Conn, peerCredential []byte) (Pipe, error)
+	Serve(ctx context.Context, substrate net.Conn, peerCredential []byte) (Pipe, error)
 }
 
 type Config struct {
@@ -68,68 +56,33 @@ func (c Config) handshakeTimeout() time.Duration {
 	return c.HandshakeTimeout
 }
 
-// Identity is fresh per run. With no CA, peers pin the QUIC Fingerprint.
-type Identity struct {
-	WireGuardPrivate, WireGuardPublic [32]byte
-	Fingerprint                       [32]byte
-	cert                              tls.Certificate
+// registry's order is the cascade order, a wire contract both sides walk independently.
+var registry = []struct {
+	id  ID
+	new func(Config) (Carrier, error)
+}{
+	{WireGuard, newWireGuard},
+	{QUIC, newQUIC},
 }
 
-func NewIdentity() (Identity, error) {
-	var id Identity
-	wg, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		return id, fmt.Errorf("generate WireGuard keypair: %w", err)
+// IDs is the cascade order, without building any carrier.
+func IDs() []ID {
+	ids := make([]ID, len(registry))
+	for i, r := range registry {
+		ids[i] = r.id
 	}
-	copy(id.WireGuardPrivate[:], wg.Bytes())
-	copy(id.WireGuardPublic[:], wg.PublicKey().Bytes())
-
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return id, fmt.Errorf("generate QUIC key: %w", err)
-	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	if err != nil {
-		return id, fmt.Errorf("generate QUIC serial: %w", err)
-	}
-	now := time.Now()
-	template := &x509.Certificate{
-		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: "mtunnel"},
-		NotBefore:             now.Add(-time.Hour),
-		NotAfter:              now.Add(365 * 24 * time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		BasicConstraintsValid: true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, pub, priv)
-	if err != nil {
-		return id, fmt.Errorf("create QUIC certificate: %w", err)
-	}
-	id.cert = tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
-	id.Fingerprint = sha256.Sum256(der)
-	return id, nil
+	return ids
 }
 
-// All's order is the cascade order, a wire contract both sides walk independently.
-func All(id Identity, cfg Config) []Carrier {
-	return []Carrier{wireGuard{id: id, cfg: cfg}, quicCarrier{id: id, cfg: cfg}}
-}
-
-// closeAll runs every step so a late ErrSubstrateAbandoned is never hidden.
-func closeAll(fns ...func() error) func() error {
-	return func() error {
-		var errs []error
-		for _, fn := range fns {
-			errs = append(errs, fn())
+// All builds every carrier in cascade order, each with a fresh credential.
+func All(cfg Config) ([]Carrier, error) {
+	carriers := make([]Carrier, len(registry))
+	for i, r := range registry {
+		c, err := r.new(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("build %s carrier: %w", r.id, err)
 		}
-		return errors.Join(errs...)
+		carriers[i] = c
 	}
-}
-
-func failed(release func() error, cause error) (Link, error) {
-	if err := release(); errors.Is(err, ErrSubstrateAbandoned) {
-		return Link{}, errors.Join(cause, err)
-	}
-	return Link{}, cause
+	return carriers, nil
 }

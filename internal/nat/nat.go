@@ -6,8 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
-	"sync"
+	"strings"
 	"time"
 
 	"github.com/pion/ice/v4"
@@ -26,19 +25,10 @@ const DefaultTimeout = 8 * time.Second
 // Past a second, gathering only waits on unreachable servers while the peer blocks on our PunchInfo.
 const DefaultGatherTimeout = 3 * time.Second
 
-// MaxRemoteCandidates bounds the parsing and checking work a peer can induce.
-const MaxRemoteCandidates = 64
-
-var ErrNoRemote = errors.New("nat: remote credentials not set")
-
 type Credentials struct {
 	Ufrag      string
 	Pwd        string
 	Candidates []string // ice.Candidate.Marshal() form
-}
-
-func (c Credentials) Valid() bool {
-	return c.Ufrag != "" && c.Pwd != "" && len(c.Candidates) > 0
 }
 
 type Config struct {
@@ -63,7 +53,7 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
-// Agent is one punch attempt and not reusable; Close also releases Connect's conn.
+// Agent is one punch attempt and not reusable; Close also releases Connect's substrate.
 type Agent struct {
 	agent *ice.Agent
 	cfg   Config
@@ -72,24 +62,23 @@ type Agent struct {
 	localTypes  []string
 	remote      Credentials
 	remoteTypes []string
-	hasRemote   bool
 
-	mu   sync.Mutex
-	conn *deadlineConn
-
-	closeOnce sync.Once
-	closeErr  error
+	sub *Substrate
 }
 
 func New(ctx context.Context, cfg Config) (*Agent, error) {
 	cfg = cfg.withDefaults()
+	level := logging.LogLevelDisabled
+	if cfg.Diagnostic {
+		level = logging.LogLevelInfo
+	}
 	iceAgent, err := ice.NewAgent(&ice.AgentConfig{
 		Urls:              parseSTUNServers(cfg.STUNServers),
 		NetworkTypes:      []ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6},
 		CandidateTypes:    []ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive},
 		STUNGatherTimeout: &cfg.GatherTimeout,
 		IncludeLoopback:   cfg.includeLoopback,
-		LoggerFactory:     logFactory(cfg.Diagnostic),
+		LoggerFactory:     &logging.DefaultLoggerFactory{Writer: slogWriter{}, DefaultLogLevel: level},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create ICE agent: %w", err)
@@ -103,20 +92,14 @@ func New(ctx context.Context, cfg Config) (*Agent, error) {
 }
 
 func (a *Agent) gather(ctx context.Context) error {
-	var (
-		mu    sync.Mutex
-		cands []ice.Candidate
-		once  sync.Once
-	)
-	done := make(chan struct{})
+	done := make(chan struct{}, 1)
 	if err := a.agent.OnCandidate(func(c ice.Candidate) {
 		if c == nil {
-			once.Do(func() { close(done) })
-			return
+			select {
+			case done <- struct{}{}:
+			default:
+			}
 		}
-		mu.Lock()
-		cands = append(cands, c)
-		mu.Unlock()
 	}); err != nil {
 		return fmt.Errorf("register ICE candidate handler: %w", err)
 	}
@@ -126,34 +109,26 @@ func (a *Agent) gather(ctx context.Context) error {
 
 	gatherCtx, cancel := context.WithTimeout(ctx, a.cfg.GatherTimeout)
 	defer cancel()
-	partial := false
 	select {
 	case <-done:
 	case <-gatherCtx.Done():
-		partial = true
 	}
 
-	mu.Lock()
-	marshalled := make([]string, len(cands))
-	types := make([]string, len(cands))
-	for i, c := range cands {
-		marshalled[i] = c.Marshal()
-		types[i] = c.Type().String()
+	cands, err := a.agent.GetLocalCandidates()
+	if err != nil {
+		return fmt.Errorf("read local ICE candidates: %w", err)
 	}
-	mu.Unlock()
-
-	if len(marshalled) == 0 {
-		if partial {
-			return fmt.Errorf("gather ICE candidates: %w", gatherCtx.Err())
-		}
-		return errors.New("nat: no ICE candidates gathered")
+	if len(cands) == 0 {
+		return errors.Join(errors.New("nat: no ICE candidates gathered"), gatherCtx.Err())
 	}
-	ufrag, pwd, err := a.agent.GetLocalUserCredentials()
+	a.local.Ufrag, a.local.Pwd, err = a.agent.GetLocalUserCredentials()
 	if err != nil {
 		return fmt.Errorf("read local ICE credentials: %w", err)
 	}
-	a.local = Credentials{Ufrag: ufrag, Pwd: pwd, Candidates: marshalled}
-	a.localTypes = types
+	for _, c := range cands {
+		a.local.Candidates = append(a.local.Candidates, c.Marshal())
+		a.localTypes = append(a.localTypes, c.Type().String())
+	}
 	return nil
 }
 
@@ -161,33 +136,25 @@ func (a *Agent) Local() Credentials { return a.local }
 
 func (a *Agent) AddRemote(remote Credentials) error {
 	if remote.Ufrag == "" || remote.Pwd == "" {
-		return fmt.Errorf("%w: peer sent no ICE credentials", ErrNoRemote)
+		return errors.New("nat: peer sent no ICE credentials")
 	}
-	candidates := remote.Candidates
-	if len(candidates) > MaxRemoteCandidates {
-		candidates = candidates[:MaxRemoteCandidates]
-	}
-	types := make([]string, 0, len(candidates))
-	for _, raw := range candidates {
+	for _, raw := range remote.Candidates {
 		candidate, err := ice.UnmarshalCandidate(raw)
 		if err != nil || a.agent.AddRemoteCandidate(candidate) != nil {
 			continue
 		}
-		types = append(types, candidate.Type().String())
+		a.remoteTypes = append(a.remoteTypes, candidate.Type().String())
 	}
-	if len(types) == 0 {
-		return fmt.Errorf("%w: no usable remote ICE candidates", ErrNoRemote)
+	if len(a.remoteTypes) == 0 {
+		return errors.New("nat: no usable remote ICE candidates")
 	}
-	a.remote, a.remoteTypes, a.hasRemote = remote, types, true
+	a.remote = remote
 	return nil
 }
 
 // Exactly one side, the client, is controlling.
-func (a *Agent) Connect(ctx context.Context, controlling bool) (net.Conn, error) {
-	if !a.hasRemote {
-		return nil, ErrNoRemote
-	}
-	connectCtx, cancel := context.WithTimeout(ctx, a.cfg.Timeout)
+func (a *Agent) Connect(ctx context.Context, controlling bool) (*Substrate, error) {
+	ctx, cancel := context.WithTimeout(ctx, a.cfg.Timeout)
 	defer cancel()
 
 	role, connect := "controlled", a.agent.Accept
@@ -195,30 +162,20 @@ func (a *Agent) Connect(ctx context.Context, controlling bool) (net.Conn, error)
 		role, connect = "controlling", a.agent.Dial
 	}
 	start := time.Now()
-	conn, err := connect(connectCtx, a.remote.Ufrag, a.remote.Pwd)
+	conn, err := connect(ctx, a.remote.Ufrag, a.remote.Pwd)
 	a.logPunch(role, time.Since(start), err)
 	if err != nil {
 		return nil, fmt.Errorf("ICE connect as %s: %w", role, err)
 	}
-	wrapped := withDeadlines(conn)
-	a.mu.Lock()
-	a.conn = wrapped
-	a.mu.Unlock()
-	return wrapped, nil
+	a.sub = NewSubstrate(conn)
+	return a.sub, nil
 }
 
-// Close stops the wrapper first: closing the agent cannot release a pump parked on its channels.
 func (a *Agent) Close() error {
-	a.closeOnce.Do(func() {
-		a.mu.Lock()
-		conn := a.conn
-		a.mu.Unlock()
-		if conn != nil {
-			conn.stop()
-		}
-		a.closeErr = a.agent.Close()
-	})
-	return a.closeErr
+	if a.sub != nil {
+		return a.sub.Close()
+	}
+	return a.agent.Close()
 }
 
 func (a *Agent) logPunch(role string, elapsed time.Duration, cause error) {
@@ -253,37 +210,10 @@ func parseSTUNServers(servers []string) []*stun.URI {
 	return uris
 }
 
-// logFactory keeps pion's plain-text logs out of the JSON stream, demoting info to debug.
-type logFactory bool
+// slogWriter keeps pion's plain-text logs out of the JSON stream.
+type slogWriter struct{}
 
-func (f logFactory) NewLogger(scope string) logging.LeveledLogger {
-	return iceLogger{scope: scope, enabled: bool(f)}
-}
-
-type iceLogger struct {
-	scope   string
-	enabled bool
-}
-
-func (l iceLogger) Trace(string)              {}
-func (l iceLogger) Tracef(string, ...any)     {}
-func (l iceLogger) Debug(string)              {}
-func (l iceLogger) Debugf(string, ...any)     {}
-func (l iceLogger) Info(msg string)           { l.emit(slog.LevelDebug, msg) }
-func (l iceLogger) Warn(msg string)           { l.emit(slog.LevelWarn, msg) }
-func (l iceLogger) Error(msg string)          { l.emit(slog.LevelError, msg) }
-func (l iceLogger) Infof(f string, a ...any)  { l.emitf(slog.LevelDebug, f, a...) }
-func (l iceLogger) Warnf(f string, a ...any)  { l.emitf(slog.LevelWarn, f, a...) }
-func (l iceLogger) Errorf(f string, a ...any) { l.emitf(slog.LevelError, f, a...) }
-
-func (l iceLogger) emit(level slog.Level, msg string) {
-	if l.enabled {
-		slog.Log(context.Background(), level, "tunnel_nat_ice", "scope", l.scope, "message", msg)
-	}
-}
-
-func (l iceLogger) emitf(level slog.Level, format string, args ...any) {
-	if l.enabled {
-		l.emit(level, fmt.Sprintf(format, args...))
-	}
+func (slogWriter) Write(p []byte) (int, error) {
+	slog.Debug("tunnel_nat_ice", "message", strings.TrimSpace(string(p)))
+	return len(p), nil
 }

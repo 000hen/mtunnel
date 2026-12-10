@@ -40,17 +40,14 @@ func NewDHT(ctx context.Context, h host.Host, asServer bool, clientMode DHTMode)
 		return nil, err
 	}
 
-	if err := connectToBootstrapPeers(ctx, h); err != nil {
-		log.Printf("Bootstrap peer connection failed: %v", err)
-	}
-
+	connectToBootstrapPeers(ctx, h)
 	return dhtInstance, nil
 }
 
-func connectToBootstrapPeers(ctx context.Context, h host.Host) error {
+func connectToBootstrapPeers(ctx context.Context, h host.Host) {
 	for _, addr := range dht.GetDefaultBootstrapPeerAddrInfos() {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return
 		}
 
 		dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -63,8 +60,6 @@ func connectToBootstrapPeers(ctx context.Context, h host.Host) error {
 			log.Printf("Connected to bootstrap peer: %s", addr.ID)
 		}
 	}
-
-	return nil
 }
 
 // FindPeer retries because the host's record may not have propagated yet.
@@ -82,9 +77,8 @@ func FindPeer(ctx context.Context, dhtInstance *dht.IpfsDHT, peerID peer.ID) (pe
 
 		if findErr == nil && len(info.Addrs) > 0 {
 			log.Printf("Discovered peer %s via DHT with %d addresses", info.ID, len(info.Addrs))
-			log.Println("Addresses found via DHT:")
 			for _, a := range info.Addrs {
-				log.Println(" -", a.String())
+				log.Println(" -", a)
 			}
 			return info, nil
 		}

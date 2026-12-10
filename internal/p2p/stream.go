@@ -14,23 +14,21 @@ import (
 
 const streamOpenTimeout = 30 * time.Second
 
-// OpenStream opens a data stream to target under cfg.ConnectionMode. Relay streams
-// need WithAllowLimitedConn: without it libp2p refuses streams on a relay-only
+// OpenDataStream opens the floor's data stream to target under cfg.ConnectionMode. Relay
+// streams need WithAllowLimitedConn: without it libp2p refuses streams on a relay-only
 // connection, so traffic silently fails until hole punching completes.
-func OpenStream(ctx context.Context, h host.Host, target peer.ID, cfg Config) (network.Stream, error) {
-	proto := cfg.protocols().Data
-
+func OpenDataStream(ctx context.Context, h host.Host, target peer.ID, cfg Config) (network.Stream, error) {
 	switch cfg.ConnectionMode {
 	case ConnectionRelayOnly:
-		return openStream(ctx, h, target, proto, streamOpenTimeout, "relay-only")
+		return openStream(ctx, h, target, DataProtocolID, streamOpenTimeout, "relay-only")
 	case ConnectionDirectOnly:
-		return openDirectStream(ctx, h, target, proto, streamOpenTimeout, cfg.Diagnostic)
+		return openDirectStream(ctx, h, target, DataProtocolID, streamOpenTimeout, cfg.Diagnostic)
 	case ConnectionDirectFirst:
 		timeout := cfg.DirectDialTimeout
 		if timeout <= 0 {
 			timeout = 15 * time.Second
 		}
-		stream, err := openDirectStream(ctx, h, target, proto, timeout, cfg.Diagnostic)
+		stream, err := openDirectStream(ctx, h, target, DataProtocolID, timeout, cfg.Diagnostic)
 		if err == nil {
 			return stream, nil
 		}
@@ -38,7 +36,7 @@ func OpenStream(ctx context.Context, h host.Host, target peer.ID, cfg Config) (n
 			return nil, ctx.Err()
 		}
 		log.Printf("relay fallback used for peer %s after direct attempt failed: %v", target, err)
-		return openStream(ctx, h, target, proto, streamOpenTimeout, "relay-fallback")
+		return openStream(ctx, h, target, DataProtocolID, streamOpenTimeout, "relay-fallback")
 	default:
 		return nil, fmt.Errorf("unsupported connection mode %q", cfg.ConnectionMode)
 	}
@@ -82,7 +80,10 @@ func openDirectStream(ctx context.Context, h host.Host, target peer.ID, proto pr
 	h.Network().Notify(notify)
 	defer h.Network().StopNotify(notify)
 	if hasDirectConnection(h, target) {
-		directConnected <- struct{}{}
+		select {
+		case directConnected <- struct{}{}:
+		default:
+		}
 	}
 
 	if diagnostic {
@@ -92,12 +93,7 @@ func openDirectStream(ctx context.Context, h host.Host, target peer.ID, proto pr
 	case <-waitCtx.Done():
 		return nil, fmt.Errorf("wait for direct connection to %s: %w (initial stream error: %v)", target, waitCtx.Err(), firstErr)
 	case <-directConnected:
-		deadline, _ := waitCtx.Deadline()
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return nil, fmt.Errorf("wait for direct connection to %s: %w", target, context.DeadlineExceeded)
-		}
-		return openStream(waitCtx, h, target, proto, remaining, "")
+		return openStream(waitCtx, h, target, proto, timeout, "")
 	}
 }
 
@@ -110,7 +106,6 @@ func hasDirectConnection(h host.Host, target peer.ID) bool {
 	return false
 }
 
-// libp2p records limitedReason, which tells a requested relay stream from a fallback one.
 func openStream(ctx context.Context, h host.Host, target peer.ID, proto protocol.ID, timeout time.Duration, limitedReason string) (network.Stream, error) {
 	streamCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

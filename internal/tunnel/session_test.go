@@ -1,9 +1,11 @@
 package tunnel
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -14,13 +16,10 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/test"
-	"github.com/multiformats/go-multiaddr"
 )
 
-// fakeNetwork stands in for libp2p's network. It embeds the interface so only the two
-// methods SessionManager actually calls need implementing; anything else would panic
-// on the nil embedded value, which is the point - a new call site should be a visible
-// failure rather than a silent nil result.
+// fakeNetwork embeds the interface so only what SessionManager calls needs implementing; a new
+// call site panics on the nil embedded value rather than silently getting a zero result.
 type fakeNetwork struct {
 	network.Network
 
@@ -28,27 +27,21 @@ type fakeNetwork struct {
 	closed []peer.ID
 }
 
-func (n *fakeNetwork) ConnsToPeer(peer.ID) []network.Conn { return nil }
-
 func (n *fakeNetwork) ClosePeer(id peer.ID) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-
 	n.closed = append(n.closed, id)
 	return nil
 }
 
-// fakeConn is the minimum of network.Conn that BeginStream touches.
-type fakeConn struct {
-	network.Conn
+func (n *fakeNetwork) closedCount() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.closed)
 }
 
-func (fakeConn) RemoteMultiaddr() multiaddr.Multiaddr {
-	return multiaddr.StringCast("/ip4/198.51.100.7/udp/4001/quic-v1")
-}
-
-// events collects what the manager emitted, decoded back from the wire so the test
-// sees exactly what an external supervisor would.
+// events collects what the manager emitted, decoded back from the wire so the test sees exactly
+// what an external supervisor would.
 type events struct {
 	mu  sync.Mutex
 	buf strings.Builder
@@ -57,7 +50,6 @@ type events struct {
 func (e *events) Write(p []byte) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-
 	return e.buf.Write(p)
 }
 
@@ -81,6 +73,15 @@ func (e *events) decoded(t *testing.T) []Output {
 	}
 }
 
+func (e *events) actions(t *testing.T) []Action {
+	t.Helper()
+	var got []Action
+	for _, o := range e.decoded(t) {
+		got = append(got, o.Action)
+	}
+	return got
+}
+
 func newTestManager(t *testing.T) (*SessionManager, *fakeNetwork, *events) {
 	t.Helper()
 	net := &fakeNetwork{}
@@ -88,9 +89,7 @@ func newTestManager(t *testing.T) (*SessionManager, *fakeNetwork, *events) {
 	return NewSessionManager(net, NewEmitter(ev)), net, ev
 }
 
-func wireGuardPeer(stop func()) *hostPeer {
-	return &hostPeer{link: newLink(nopStream{}), plane: plane{id: carrier.WireGuard}, stop: stop}
-}
+const testAddr = "/ip4/198.51.100.7/udp/4001/quic-v1"
 
 // nopStream is a control stream whose peer is never heard from.
 type nopStream struct{}
@@ -110,243 +109,225 @@ func testPeer(t *testing.T) peer.ID {
 	return id
 }
 
-// TestBeginStreamReportsRegisteredTier covers what the CONNECTED event tells an
-// operator: the tier its traffic actually rides, not the floor it would have used.
-func TestBeginStreamReportsRegisteredTier(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name     string
-		register bool
-		want     carrier.ID
-	}{
-		// No registration is itself the answer: libp2p is the tier whose streams
-		// arrive with nothing else set up.
-		{name: "unregistered peer reports the floor", register: false, want: carrier.Libp2p},
-		{name: "registered peer reports its tier", register: true, want: carrier.WireGuard},
+func begin(t *testing.T, sm *SessionManager, id peer.ID) *session {
+	t.Helper()
+	sess := sm.begin(context.Background(), id)
+	if sess == nil {
+		t.Fatal("begin refused a new peer on a live manager")
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			sm, _, ev := newTestManager(t)
-			id := testPeer(t)
-
-			if tt.register {
-				sm.attach(id, wireGuardPeer(func() {}))
-			}
-			if !sm.BeginStream(id, fakeConn{}) {
-				t.Fatal("BeginStream refused a stream on a live manager")
-			}
-			defer sm.EndStream(id)
-
-			emitted := ev.decoded(t)
-			if len(emitted) != 1 || emitted[0].Action != CONNECTED {
-				t.Fatalf("emitted %+v, want one CONNECTED event", emitted)
-			}
-			if emitted[0].Tier != tt.want {
-				t.Errorf("CONNECTED reported tier %q, want %q", emitted[0].Tier, tt.want)
-			}
-		})
-	}
+	return sess
 }
 
-// TestDetachChecksIdentity guards the ABA hazard flowTable.remove documents: a plane
-// can still be unwinding when the peer reconnects and attaches a replacement, and
-// evicting by peer alone would kill the live one.
-func TestDetachChecksIdentity(t *testing.T) {
-	t.Parallel()
-	sm, _, _ := newTestManager(t)
-	id := testPeer(t)
-
-	stale := wireGuardPeer(func() {})
-	sm.attach(id, stale)
-	// Attaching a replacement retires the predecessor, but the predecessor's own
-	// deferred detach still runs afterwards.
-	sm.attach(id, wireGuardPeer(func() {}))
-	sm.detach(id, stale)
-
-	if !sm.BeginStream(id, fakeConn{}) {
-		t.Fatal("BeginStream refused a stream on a live manager")
-	}
-	defer sm.EndStream(id)
-
-	sm.mu.Lock()
-	_, stillRegistered := sm.peers[id]
-	sm.mu.Unlock()
-	if !stillRegistered {
-		t.Fatal("a stale unregister evicted the live tier")
-	}
-}
-
-// TestAttachRetiresPredecessor covers the leak a second negotiation would otherwise
-// cause: only one plane can carry a peer's traffic, so the displaced one has to be
-// told to release its device and substrate.
-func TestAttachRetiresPredecessor(t *testing.T) {
-	t.Parallel()
-	sm, _, _ := newTestManager(t)
-	id := testPeer(t)
-
-	stopped := make(chan struct{})
-	sm.attach(id, wireGuardPeer(func() { close(stopped) }))
-	sm.attach(id, wireGuardPeer(func() {}))
-
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the displaced tier was never retired")
-	}
-}
-
-// TestAttachWhileClosing covers the window between Shutdown starting and a plane's
-// own context noticing: an attach that took then would leave a plane nothing stops.
-func TestAttachWhileClosing(t *testing.T) {
-	t.Parallel()
-	sm, _, _ := newTestManager(t)
-	id := testPeer(t)
-
-	sm.Shutdown()
-
-	stopped := make(chan struct{})
-	hp := wireGuardPeer(func() { close(stopped) })
-	sm.attach(id, hp)
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a plane attached during shutdown was never stopped")
-	}
-	sm.mu.Lock()
-	_, attached := sm.peers[id]
-	sm.mu.Unlock()
-	if attached {
-		t.Error("attach took a plane after shutdown")
-	}
-	sm.detach(id, hp)
-}
-
-// TestShutdownStopsTiersBeforeWaiting is the deadlock guard for the whole tier. A
-// non-libp2p tier's forwarded connections are not libp2p streams, so Shutdown's
-// stream resets never release them - only the registered stop does. Waiting first
-// would wait forever.
-func TestShutdownStopsTiersBeforeWaiting(t *testing.T) {
-	t.Parallel()
-	sm, _, _ := newTestManager(t)
-	id := testPeer(t)
-
-	// A handler that only finishes once its tier is stopped, standing in for a
-	// forward blocked on a virtual connection.
-	release := make(chan struct{})
-	sm.attach(id, wireGuardPeer(func() { close(release) }))
-	if !sm.BeginStream(id, fakeConn{}) {
-		t.Fatal("BeginStream refused a stream on a live manager")
-	}
+// serveFake attaches a session whose handler, like the real one, returns once the session is stopped.
+func serveFake(t *testing.T, sm *SessionManager, id peer.ID, l *link, fp *floorPipe) *session {
+	t.Helper()
+	sess := begin(t, sm, id)
+	sess.link, sess.floor, sess.tier, sess.addr = l, fp, carrier.WireGuard, testAddr
+	sm.attach(id, sess)
 	go func() {
-		<-release
-		sm.EndStream(id)
+		<-sess.ctx.Done()
+		sm.end(id, sess)
 	}()
+	return sess
+}
 
+func requireStopped(t *testing.T, sess *session) {
+	t.Helper()
+	select {
+	case <-sess.ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session was never stopped")
+	}
+}
+
+func requireReturns(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s never returned", what)
+	}
+}
+
+func inBackground(f func()) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sm.Shutdown()
+		f()
 	}()
+	return done
+}
 
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Shutdown waited for handlers it never released; tier stops must run before the wait")
+// TestAttachReportsSession covers what the CONNECTED event tells an operator: one event per
+// session, naming the tier its traffic actually rides and where the peer is.
+func TestAttachReportsSession(t *testing.T) {
+	t.Parallel()
+	sm, _, ev := newTestManager(t)
+	id := testPeer(t)
+
+	sess := begin(t, sm, id)
+	sess.tier, sess.addr = carrier.WireGuard, testAddr
+	sm.attach(id, sess)
+	if got := sm.List(); !slices.Equal(got, []peer.ID{id}) {
+		t.Errorf("List = %v, want the attached session", got)
+	}
+	sm.end(id, sess)
+
+	emitted := ev.decoded(t)
+	if got := ev.actions(t); !slices.Equal(got, []Action{CONNECTED, DISCONNECT}) {
+		t.Fatalf("emitted %v, want one CONNECTED then one DISCONNECT", got)
+	}
+	if emitted[0].Tier != carrier.WireGuard || emitted[0].Addr != testAddr || emitted[0].SessionId != id {
+		t.Errorf("CONNECTED = %+v, want tier %q, addr %q, session %s", emitted[0], carrier.WireGuard, testAddr, id)
 	}
 }
 
-// TestRemoveStopsTier covers the operator DISCONNECT path, which has the same reach
-// problem as shutdown: closing the peer's libp2p connection does not sever a data
-// plane that is not made of libp2p streams.
-func TestRemoveStopsTier(t *testing.T) {
+// TestNegotiatingSessionIsUnlisted: a session is reported only once it attaches, and one that never
+// does ends without a DISCONNECT.
+func TestNegotiatingSessionIsUnlisted(t *testing.T) {
 	t.Parallel()
 	sm, net, ev := newTestManager(t)
 	id := testPeer(t)
 
-	stopped := make(chan struct{})
-	sm.attach(id, wireGuardPeer(func() { close(stopped) }))
-	if !sm.BeginStream(id, fakeConn{}) {
-		t.Fatal("BeginStream refused a stream on a live manager")
+	sess := begin(t, sm, id)
+	if got := sm.List(); len(got) != 0 {
+		t.Errorf("List = %v while negotiating, want empty", got)
 	}
-
 	sm.Remove(id)
-
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Remove left the peer's tier running")
+	if net.closedCount() != 0 || sess.ctx.Err() != nil {
+		t.Error("Remove acted on a session that never attached")
 	}
-	sm.EndStream(id)
-
-	net.mu.Lock()
-	closed := len(net.closed)
-	net.mu.Unlock()
-	if closed != 1 {
-		t.Errorf("ClosePeer called %d times, want 1", closed)
-	}
-
-	emitted := ev.decoded(t)
-	if len(emitted) != 2 || emitted[1].Action != DISCONNECT {
-		t.Fatalf("emitted %+v, want CONNECTED then DISCONNECT", emitted)
-	}
-	// EndStream after Remove must not emit a second DISCONNECT: the session is
-	// already gone, and a duplicate would confuse a supervisor tracking peers.
-	if got := len(ev.decoded(t)); got != 2 {
-		t.Errorf("emitted %d events after EndStream, want 2", got)
+	sm.end(id, sess)
+	if got := ev.actions(t); len(got) != 0 {
+		t.Errorf("emitted %v for a session that never attached, want nothing", got)
 	}
 }
 
-// TestRemoveWithoutSessionIsNoOp preserves the documented contract that
-// disconnecting a peer that is not connected emits nothing.
+// TestSecondNegotiationRejected: one peer carries one session, so a second negotiate stream from a
+// peer that already has one is refused rather than displacing it.
+func TestSecondNegotiationRejected(t *testing.T) {
+	t.Parallel()
+	sm, _, _ := newTestManager(t)
+	id := testPeer(t)
+
+	first := begin(t, sm, id)
+	if sm.begin(context.Background(), id) != nil {
+		t.Fatal("a second negotiation from the same peer was accepted")
+	}
+	sm.attach(id, first)
+	if sm.begin(context.Background(), id) != nil {
+		t.Fatal("a negotiation from an attached peer was accepted")
+	}
+	sm.end(id, first)
+	if sess := sm.begin(context.Background(), id); sess == nil {
+		t.Fatal("the peer could not negotiate again after its session ended")
+	} else {
+		sm.end(id, sess)
+	}
+}
+
+// TestEndChecksIdentity: a removed session can still be unwinding when its peer negotiates a
+// successor, and ending it by peer alone would evict the live one.
+func TestEndChecksIdentity(t *testing.T) {
+	t.Parallel()
+	sm, _, ev := newTestManager(t)
+	id := testPeer(t)
+
+	stale := begin(t, sm, id)
+	stale.link = newLink(nopStream{})
+	sm.attach(id, stale)
+	sm.Remove(id)
+	successor := begin(t, sm, id)
+	sm.attach(id, successor)
+	sm.end(id, stale)
+
+	if got := sm.List(); !slices.Equal(got, []peer.ID{id}) {
+		t.Fatal("a stale end evicted the live session")
+	}
+	if got := ev.actions(t); !slices.Equal(got, []Action{CONNECTED, DISCONNECT, CONNECTED}) {
+		t.Errorf("emitted %v, want CONNECTED, DISCONNECT, CONNECTED", got)
+	}
+	sm.end(id, successor)
+}
+
+// TestAttachWhileClosing covers the window between Shutdown starting and a session's handler
+// noticing: an attach then must not report a session nothing will end.
+func TestAttachWhileClosing(t *testing.T) {
+	t.Parallel()
+	sm, _, ev := newTestManager(t)
+	id := testPeer(t)
+
+	sess := begin(t, sm, id)
+	shut := inBackground(sm.Shutdown)
+	requireStopped(t, sess)
+	sm.attach(id, sess)
+	if got := sm.List(); len(got) != 0 {
+		t.Errorf("List = %v, attach took a session after shutdown", got)
+	}
+	sm.end(id, sess)
+	requireReturns(t, shut, "Shutdown")
+	if got := ev.actions(t); len(got) != 0 {
+		t.Errorf("emitted %v, want nothing", got)
+	}
+}
+
+// TestHandlersRefusedAfterShutdown pins what makes the negotiate handler safe to wait on: Shutdown
+// waits for every handler, and once it has begun a late handler cannot Add concurrently with Wait.
+func TestHandlersRefusedAfterShutdown(t *testing.T) {
+	t.Parallel()
+	sm, _, _ := newTestManager(t)
+	id := testPeer(t)
+
+	sess := begin(t, sm, id)
+	shut := inBackground(sm.Shutdown)
+	select {
+	case <-shut:
+		t.Fatal("Shutdown returned while a handler was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	sm.end(id, sess)
+	requireReturns(t, shut, "Shutdown")
+	if sm.begin(context.Background(), test.RandPeerIDFatal(t)) != nil {
+		t.Error("begin accepted after shutdown; a late handler could race Wait")
+	}
+}
+
+// TestRemoveStopsSession covers the operator DISCONNECT path: closing the peer's libp2p connection
+// does not reach a data plane that is not made of libp2p streams.
+func TestRemoveStopsSession(t *testing.T) {
+	t.Parallel()
+	sm, net, ev := newTestManager(t)
+	id := testPeer(t)
+
+	sess := serveFake(t, sm, id, newLink(nopStream{}), nil)
+	sm.Remove(id)
+	requireStopped(t, sess)
+	// The handler's own end must not emit a second DISCONNECT.
+	sm.Shutdown()
+
+	if n := net.closedCount(); n != 1 {
+		t.Errorf("ClosePeer called %d times, want 1", n)
+	}
+	if got := ev.actions(t); !slices.Equal(got, []Action{CONNECTED, DISCONNECT}) {
+		t.Fatalf("emitted %v, want CONNECTED then one DISCONNECT", got)
+	}
+	if ids := sm.List(); len(ids) != 0 {
+		t.Errorf("List = %v after Remove, want empty", ids)
+	}
+}
+
+// TestRemoveWithoutSessionIsNoOp: disconnecting a peer that is not connected emits nothing.
 func TestRemoveWithoutSessionIsNoOp(t *testing.T) {
 	t.Parallel()
 	sm, net, ev := newTestManager(t)
 
 	sm.Remove(testPeer(t))
 
-	net.mu.Lock()
-	closed := len(net.closed)
-	net.mu.Unlock()
-	if closed != 0 {
-		t.Errorf("ClosePeer called %d times for an unconnected peer, want 0", closed)
+	if n := net.closedCount(); n != 0 {
+		t.Errorf("ClosePeer called %d times for an unconnected peer, want 0", n)
 	}
 	if emitted := ev.decoded(t); len(emitted) != 0 {
 		t.Errorf("emitted %+v for an unconnected peer, want nothing", emitted)
-	}
-}
-
-// TestNegotiatorsRefusedAfterShutdown pins what makes the negotiate handler safe to
-// wait on: once Shutdown has begun, a handler libp2p dispatched just before removal
-// cannot Add concurrently with Wait.
-func TestNegotiatorsRefusedAfterShutdown(t *testing.T) {
-	t.Parallel()
-	sm, _, _ := newTestManager(t)
-	id := testPeer(t)
-
-	if !sm.beginNegotiation(id) {
-		t.Fatal("beginNegotiation refused before shutdown")
-	}
-	waited := make(chan struct{})
-	go func() {
-		sm.Shutdown()
-		close(waited)
-	}()
-
-	select {
-	case <-waited:
-		t.Fatal("Shutdown returned while a negotiation was still in flight")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	sm.endNegotiation(id)
-	select {
-	case <-waited:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Shutdown did not return after the last negotiation finished")
-	}
-	if sm.beginNegotiation(id) {
-		t.Error("beginNegotiation accepted after shutdown; a late handler could race Wait")
 	}
 }
 
@@ -356,43 +337,114 @@ func TestRemoveSendsBye(t *testing.T) {
 	id := testPeer(t)
 
 	local, remote := streamPair(t)
-	sm.attach(id, &hostPeer{link: newLink(local), plane: floor, stop: func() {}})
-	if !sm.BeginStream(id, fakeConn{}) {
-		t.Fatal("BeginStream refused a stream on a live manager")
-	}
+	serveFake(t, sm, id, newLink(local), nil)
 	sm.Remove(id)
-	sm.EndStream(id)
 
 	if got := readAll(t, remote); got != byeFrame {
 		t.Fatalf("removed peer received %s, want the Bye frame %s", got, byeFrame)
 	}
 }
 
+// TestShutdownByesAndStopsEveryPeer is also the deadlock guard: each handler serves its session
+// until stopped, so Shutdown must stop sessions before waiting on them.
 func TestShutdownByesAndStopsEveryPeer(t *testing.T) {
 	t.Parallel()
-	sm, _, _ := newTestManager(t)
+	sm, fnet, ev := newTestManager(t)
 
 	type peerEnd struct {
-		remote  net.Conn
-		stopped chan struct{}
+		remote net.Conn
+		sess   *session
 	}
 	var ends []peerEnd
 	for range 2 {
 		local, remote := streamPair(t)
-		end := peerEnd{remote: remote, stopped: make(chan struct{})}
-		sm.attach(test.RandPeerIDFatal(t), &hostPeer{link: newLink(local), plane: floor, stop: func() { close(end.stopped) }})
-		ends = append(ends, end)
+		ends = append(ends, peerEnd{remote, serveFake(t, sm, test.RandPeerIDFatal(t), newLink(local), nil)})
 	}
-	sm.Shutdown()
+	requireReturns(t, inBackground(sm.Shutdown), "Shutdown")
 
 	for i, end := range ends {
 		if got := readAll(t, end.remote); got != byeFrame {
 			t.Errorf("peer %d received %s, want the Bye frame %s", i, got, byeFrame)
 		}
-		select {
-		case <-end.stopped:
-		default:
+		if end.sess.ctx.Err() == nil {
 			t.Errorf("peer %d was not stopped by Shutdown", i)
 		}
+	}
+	if n := fnet.closedCount(); n != 2 {
+		t.Errorf("ClosePeer called %d times, want 2", n)
+	}
+	if got := ev.actions(t); !slices.Equal(got, []Action{CONNECTED, CONNECTED, DISCONNECT, DISCONNECT}) {
+		t.Errorf("emitted %v, want each session's CONNECTED and DISCONNECT", got)
+	}
+}
+
+func floorHolds(p *floorPipe, s stream) bool {
+	cur, _ := p.streams.peek()
+	return cur != nil && cur.stream == s
+}
+
+func requireParked(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+		t.Fatal("adoptData returned instead of waiting on the negotiation in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// TestAdoptDataWaitsForAttach: the client opens its data stream as soon as its own negotiation
+// ends, which can be before the host's session attaches.
+func TestAdoptDataWaitsForAttach(t *testing.T) {
+	t.Parallel()
+	sm, _, _ := newTestManager(t)
+	id := testPeer(t)
+
+	sess := begin(t, sm, id)
+	stream := &floorStreamStub{}
+	done := inBackground(func() { sm.adoptData(id, stream) })
+	requireParked(t, done)
+	sess.link, sess.floor, sess.tier = newLink(nopStream{}), newFloorPipe(), carrier.Libp2p
+	sm.attach(id, sess)
+
+	requireReturns(t, done, "adoptData")
+	if !floorHolds(sess.floor, stream) {
+		t.Fatal("stream did not reach the session")
+	}
+	sm.end(id, sess)
+}
+
+// TestAdoptDataWakesWhenNegotiationFails: a data stream parked on a negotiation that then fails is
+// reset at once.
+func TestAdoptDataWakesWhenNegotiationFails(t *testing.T) {
+	t.Parallel()
+	sm, _, _ := newTestManager(t)
+	id := testPeer(t)
+
+	sess := begin(t, sm, id)
+	stream := &floorStreamStub{}
+	done := inBackground(func() { sm.adoptData(id, stream) })
+	requireParked(t, done)
+	sm.end(id, sess)
+
+	requireReturns(t, done, "adoptData")
+	if stream.resets != 1 {
+		t.Fatalf("stream reset %d times, want 1", stream.resets)
+	}
+}
+
+// TestControlReopenAfterRemoveGetsBye: a removed session may still be unwinding, but its peer is no
+// longer negotiating, so a control reopen must be told Bye rather than reset to retry.
+func TestControlReopenAfterRemoveGetsBye(t *testing.T) {
+	t.Parallel()
+	sm, _, _ := newTestManager(t)
+	id := testPeer(t)
+
+	serveFake(t, sm, id, newLink(nopStream{}), nil)
+	sm.Remove(id)
+
+	local, remote := streamPair(t)
+	sm.adoptControl(id, local)
+	if got := readAll(t, remote); got != byeFrame {
+		t.Fatalf("reopen after Remove received %s, want the Bye frame %s", got, byeFrame)
 	}
 }

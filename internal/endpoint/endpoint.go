@@ -1,28 +1,15 @@
-// Package endpoint carries a local TCP or UDP service over tunnel streams, using only the stdlib.
+// Package endpoint carries a local TCP or UDP service over virtual connections, using only the stdlib.
 package endpoint
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
+	"sync"
 	"time"
 )
-
-// Stream is satisfied structurally by libp2p's network.Stream.
-type Stream interface {
-	io.ReadWriteCloser
-	Reset() error
-}
-
-type Opener interface {
-	OpenStream(ctx context.Context) (Stream, error)
-}
-
-type Acceptor interface {
-	AcceptStream(ctx context.Context) (Stream, error)
-}
 
 // Network travels in the gob token: it must stay a plain string kind with no marshal methods.
 type Network string
@@ -32,13 +19,15 @@ const (
 	UDP Network = "udp"
 )
 
-func (n Network) Datagram() bool { return n == UDP }
+// Dialer opens a virtual connection to the host's service. A UDP one keeps message
+// boundaries: each Write is one datagram, each Read returns one.
+type Dialer func(ctx context.Context) (net.Conn, error)
 
-// Listen is the client's local side; Serve is the host's, piping s to localhost:port.
+// Listen is the client's local side; Serve is the host's, piping a virtual conn to localhost:port.
 type Endpoint interface {
 	Network() Network
-	Listen(ctx context.Context, port int, open Opener) (*Listener, error)
-	Serve(ctx context.Context, s Stream, port int)
+	Listen(ctx context.Context, port int, dial Dialer) (*Listener, error)
+	Serve(ctx context.Context, conn net.Conn, port int)
 }
 
 var endpoints = map[Network]Endpoint{TCP: tcpEndpoint{}, UDP: udpEndpoint{}}
@@ -70,34 +59,70 @@ func (l *Listener) Port() int {
 	}
 }
 
-const localDialTimeout = 10 * time.Second
+const (
+	localDialTimeout = 10 * time.Second
+	// A virtual dial waits out a pipe outage; past this the session is not coming back for it.
+	virtualDialTimeout = 30 * time.Second
+)
 
-func dialLocal(ctx context.Context, network Network, s Stream, port int, pipe func(Stream, net.Conn)) {
-	defer s.Close()
+// copyFunc moves src to dst until src ends, and decides how that end reaches the other direction.
+type copyFunc func(dst, src net.Conn)
 
+func newListener(ctx context.Context, ln net.Listener, dial Dialer, transfer copyFunc) *Listener {
+	return &Listener{Addr: ln.Addr(), serve: func() { acceptLocalConns(ctx, ln, dial, transfer) }, close: ln.Close}
+}
+
+// acceptLocalConns gives each local conn its own virtual conn. Each dial runs in the conn's own
+// goroutine, so a dial waiting out a pipe outage never holds up the next conn.
+func acceptLocalConns(ctx context.Context, ln net.Listener, dial Dialer, transfer copyFunc) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for {
+		conn, err := ln.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil {
+			log.Printf("Failed to accept local connection: %v", err)
+			continue
+		}
+		wg.Go(func() {
+			defer conn.Close()
+			dialCtx, cancel := context.WithTimeout(ctx, virtualDialTimeout)
+			virtual, err := dial(dialCtx)
+			cancel()
+			if err != nil {
+				log.Printf("Failed to open tunnel connection for %s: %v", conn.RemoteAddr(), err)
+				return
+			}
+			defer virtual.Close()
+			pipe(ctx, virtual, conn, transfer)
+		})
+	}
+}
+
+func dialLocal(ctx context.Context, network string, virtual net.Conn, port int, transfer copyFunc) {
+	defer virtual.Close()
 	addr := fmt.Sprintf("localhost:%d", port)
-	dialer := net.Dialer{Timeout: localDialTimeout}
-	conn, err := dialer.DialContext(ctx, string(network), addr)
+	local, err := (&net.Dialer{Timeout: localDialTimeout}).DialContext(ctx, network, addr)
 	if err != nil {
 		log.Printf("Failed to connect to local service on %s: %v", addr, err)
 		return
 	}
-	defer conn.Close()
-
-	log.Printf("Connected to local service on %s", addr)
-	pipe(s, conn)
+	defer local.Close()
+	pipe(ctx, virtual, local, transfer)
 }
 
-// ConnStream adapts a net.Conn to Stream; with no separate abort, Reset closes.
-type ConnStream struct {
-	net.Conn
-}
-
-func (c ConnStream) Reset() error { return c.Conn.Close() }
-
-func (c ConnStream) CloseWrite() error {
-	if conn, ok := c.Conn.(interface{ CloseWrite() error }); ok {
-		return conn.CloseWrite()
-	}
-	return c.Conn.Close()
+// pipe copies both directions until both end. Cancelling ctx closes both sides: after a TCP
+// half-close, the other direction blocks reading a local conn that only closing releases.
+func pipe(ctx context.Context, a, b net.Conn, transfer copyFunc) {
+	stop := context.AfterFunc(ctx, func() {
+		_ = a.Close()
+		_ = b.Close()
+	})
+	defer stop()
+	var wg sync.WaitGroup
+	wg.Go(func() { transfer(a, b) })
+	wg.Go(func() { transfer(b, a) })
+	wg.Wait()
 }

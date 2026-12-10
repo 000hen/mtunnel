@@ -2,212 +2,160 @@ package carrier
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"mtunnel-libp2p/internal/endpoint"
 )
 
 const (
-	alpn               = "mtunnel/2"
-	quicKeepAlive      = 15 * time.Second
-	quicMaxIdle        = 60 * time.Second
-	maxIncomingStreams = 1024
-	closeCode          = 0
-	muxDrainTimeout    = 2 * time.Second
+	alpn          = "mtunnel/3"
+	quicKeepAlive = 15 * time.Second
+	quicMaxIdle   = 60 * time.Second
+	closeCode     = 0
 )
 
 type quicCarrier struct {
-	id  Identity
+	id  quicIdentity
 	cfg Config
 }
 
-func (quicCarrier) ID() ID { return QUIC }
+// With no CA, the peer pins fingerprint, the SHA-256 of the certificate.
+type quicIdentity struct {
+	cert        tls.Certificate
+	fingerprint [32]byte
+}
 
-func (q quicCarrier) Dial(ctx context.Context, substrate net.Conn, p Peer) (Link, error) {
-	t, err := quicDial(ctx, substrate, q.config(p))
+func newQUIC(cfg Config) (Carrier, error) {
+	id, err := newQUICIdentity()
 	if err != nil {
-		return Link{}, err
+		return nil, err
 	}
-	return Link{Opener: t, Close: t.Close}, nil
+	return &quicCarrier{id: id, cfg: cfg}, nil
 }
 
-func (q quicCarrier) Serve(ctx context.Context, substrate net.Conn, p Peer) (Link, error) {
-	t, err := quicAccept(ctx, substrate, q.config(p))
+func newQUICIdentity() (quicIdentity, error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return Link{}, err
+		return quicIdentity{}, fmt.Errorf("generate QUIC key: %w", err)
 	}
-	return Link{Acceptor: t, Close: t.Close}, nil
-}
-
-func (q quicCarrier) config(p Peer) quicConfig {
-	return quicConfig{
-		Identity:         q.id,
-		PeerFingerprint:  p.QUICFingerprint,
-		Datagrams:        p.Datagram,
-		HandshakeTimeout: q.cfg.HandshakeTimeout,
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return quicIdentity{}, fmt.Errorf("generate QUIC serial: %w", err)
 	}
-}
-
-type quicConfig struct {
-	Identity         Identity
-	PeerFingerprint  [32]byte
-	Datagrams        bool
-	HandshakeTimeout time.Duration
-}
-
-type quicTunnel struct {
-	pc    *packetConn
-	tr    *quic.Transport
-	ln    *quic.Listener // accepting side only
-	conn  *quic.Conn
-	mux   *flowMux
-	codec *datagramCodec
-
-	closeOnce sync.Once
-	closeErr  error
-}
-
-func quicDial(ctx context.Context, substrate net.Conn, cfg quicConfig) (*quicTunnel, error) {
-	return startQUIC(ctx, substrate, cfg, true)
-}
-
-func quicAccept(ctx context.Context, substrate net.Conn, cfg quicConfig) (*quicTunnel, error) {
-	return startQUIC(ctx, substrate, cfg, false)
-}
-
-func startQUIC(ctx context.Context, substrate net.Conn, cfg quicConfig, dialing bool) (*quicTunnel, error) {
-	if len(cfg.Identity.cert.Certificate) == 0 {
-		return nil, errors.New("quic: no local identity")
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "mtunnel"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
 	}
-	if cfg.PeerFingerprint == ([32]byte{}) {
-		return nil, errors.New("quic: peer supplied no certificate fingerprint")
+	der, err := x509.CreateCertificate(rand.Reader, template, template, pub, priv)
+	if err != nil {
+		return quicIdentity{}, fmt.Errorf("create QUIC certificate: %w", err)
 	}
-	timeout := Config{HandshakeTimeout: cfg.HandshakeTimeout}.handshakeTimeout()
+	return quicIdentity{
+		cert:        tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv},
+		fingerprint: sha256.Sum256(der),
+	}, nil
+}
+
+func (*quicCarrier) ID() ID { return QUIC }
+
+func (q *quicCarrier) Credential() []byte { return q.id.fingerprint[:] }
+
+func (q *quicCarrier) Dial(ctx context.Context, substrate net.Conn, peerCredential []byte) (Pipe, error) {
+	return q.start(ctx, substrate, peerCredential, true)
+}
+
+func (q *quicCarrier) Serve(ctx context.Context, substrate net.Conn, peerCredential []byte) (Pipe, error) {
+	return q.start(ctx, substrate, peerCredential, false)
+}
+
+var errNoPeerFingerprint = errors.New("quic: peer supplied no usable certificate fingerprint")
+
+func (q *quicCarrier) start(ctx context.Context, substrate net.Conn, peerCredential []byte, dialing bool) (Pipe, error) {
+	var peer [32]byte
+	if len(peerCredential) != len(peer) {
+		return nil, errNoPeerFingerprint
+	}
+	copy(peer[:], peerCredential)
+
+	timeout := q.cfg.handshakeTimeout()
 	qcfg := &quic.Config{
-		EnableDatagrams:      cfg.Datagrams,
-		HandshakeIdleTimeout: timeout,
-		KeepAlivePeriod:      quicKeepAlive,
-		MaxIdleTimeout:       quicMaxIdle,
-		MaxIncomingStreams:   maxIncomingStreams,
-		// No DF bit on the substrate: PMTU discovery could only blackhole.
+		EnableDatagrams:       true,
+		HandshakeIdleTimeout:  timeout,
+		KeepAlivePeriod:       quicKeepAlive,
+		MaxIdleTimeout:        quicMaxIdle,
+		MaxIncomingStreams:    -1,
+		MaxIncomingUniStreams: -1,
+		// No DF bit on the substrate: PMTU discovery could only blackhole. The packet size stays
+		// at quic-go's 1280-byte initial size, which is what bounds SessionMTU.
 		DisablePathMTUDiscovery: true,
 	}
-
-	pc := newPacketConn(substrate)
-	tr := &quic.Transport{Conn: pc}
+	p := &quicPipe{pc: newPacketConn(substrate)}
+	p.tr = &quic.Transport{Conn: p.pc}
 	hctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var (
-		ln   *quic.Listener
-		conn *quic.Conn
-		err  error
-	)
-	role := "accept"
+	var err error
 	if dialing {
-		role = "dial"
-		conn, err = tr.Dial(hctx, pc.remote, cfg.Identity.clientTLS(cfg.PeerFingerprint), qcfg)
-	} else if ln, err = tr.Listen(cfg.Identity.serverTLS(cfg.PeerFingerprint), qcfg); err == nil {
-		conn, err = ln.Accept(hctx)
+		p.conn, err = p.tr.Dial(hctx, p.pc.remote, q.id.clientTLS(peer), qcfg)
+	} else if p.ln, err = p.tr.Listen(q.id.serverTLS(peer), qcfg); err == nil {
+		p.conn, err = p.ln.Accept(hctx)
 	}
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("quic: %s: %w", role, err), releaseQUIC(ln, tr, pc))
+		_ = p.Close()
+		return nil, fmt.Errorf("quic: %w", err)
 	}
-	if state := conn.ConnectionState(); cfg.Datagrams && (!state.SupportsDatagrams.Local || !state.SupportsDatagrams.Remote) {
-		_ = conn.CloseWithError(closeCode, "datagrams unsupported")
-		_ = releaseQUIC(ln, tr, pc)
-		return nil, errors.New("quic: peer did not enable QUIC datagram support")
-	}
-
-	t := &quicTunnel{pc: pc, tr: tr, ln: ln, conn: conn}
-	if cfg.Datagrams {
-		t.codec = newDatagramCodec(conn.SendDatagram, func() ([]byte, error) {
-			return conn.ReceiveDatagram(conn.Context())
-		})
-		t.mux = newFlowMux(muxConfig{Send: t.codec.Send, Recv: t.codec.Recv, Dialing: dialing})
-	}
-	return t, nil
+	return p, nil
 }
 
-// releaseQUIC closes the transport first: its Close needs working read deadlines.
-func releaseQUIC(ln *quic.Listener, tr *quic.Transport, pc *packetConn) error {
-	if ln != nil {
-		_ = ln.Close()
-	}
-	_ = tr.Close()
-	return pc.Close()
+// quicPipe carries each packet in one DATAGRAM frame; the connection opens no streams.
+type quicPipe struct {
+	pc   *packetConn
+	tr   *quic.Transport
+	ln   *quic.Listener // accepting side only
+	conn *quic.Conn
+
+	closeOnce sync.Once
 }
 
-func (t *quicTunnel) OpenStream(ctx context.Context) (endpoint.Stream, error) {
-	if t.mux != nil {
-		return t.mux.OpenStream(ctx)
-	}
-	s, err := t.conn.OpenStreamSync(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("quic: open stream: %w", err)
-	}
-	return quicStream{s}, nil
-}
+func (q *quicPipe) Send(packet []byte) error { return q.conn.SendDatagram(packet) }
 
-func (t *quicTunnel) AcceptStream(ctx context.Context) (endpoint.Stream, error) {
-	if t.mux != nil {
-		return t.mux.AcceptStream(ctx)
-	}
-	s, err := t.conn.AcceptStream(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("quic: accept stream: %w", err)
-	}
-	return quicStream{s}, nil
-}
+func (q *quicPipe) Recv() ([]byte, error) { return q.conn.ReceiveDatagram(q.conn.Context()) }
 
-func (t *quicTunnel) Close() error {
-	t.closeOnce.Do(func() {
-		_ = t.conn.CloseWithError(closeCode, "tunnel closed")
-		if t.mux != nil {
-			t.codec.Close()
-			_ = t.mux.Close()
-			timer := time.NewTimer(muxDrainTimeout)
-			select {
-			case <-t.mux.Done():
-			case <-timer.C:
-			}
-			timer.Stop()
+// The substrate closes before the transport: Transport.Close wakes its read loop with a read
+// deadline, which a substrate lease ignores, and then waits for that loop to exit.
+func (q *quicPipe) Close() error {
+	q.closeOnce.Do(func() {
+		if q.conn != nil {
+			_ = q.conn.CloseWithError(closeCode, "tunnel closed")
 		}
-		if t.ln != nil {
-			_ = t.ln.Close()
+		if q.ln != nil {
+			_ = q.ln.Close()
 		}
-		t.closeErr = errors.Join(t.tr.Close(), t.pc.Close())
+		_ = q.pc.Close()
+		_ = q.tr.Close()
 	})
-	return t.closeErr
-}
-
-type quicStream struct{ *quic.Stream }
-
-func (s quicStream) CloseWrite() error { return s.Stream.Close() }
-
-// Close ends both halves, as libp2p's does, so a parked reader is released.
-func (s quicStream) Close() error {
-	s.Stream.CancelRead(closeCode)
-	return s.Stream.Close()
-}
-
-func (s quicStream) Reset() error {
-	s.Stream.CancelWrite(closeCode)
-	s.Stream.CancelRead(closeCode)
 	return nil
 }
 
-func (id Identity) clientTLS(peer [32]byte) *tls.Config {
+func (id quicIdentity) clientTLS(peer [32]byte) *tls.Config {
 	return &tls.Config{
 		Certificates:          []tls.Certificate{id.cert},
 		NextProtos:            []string{alpn},
@@ -217,7 +165,7 @@ func (id Identity) clientTLS(peer [32]byte) *tls.Config {
 	}
 }
 
-func (id Identity) serverTLS(peer [32]byte) *tls.Config {
+func (id quicIdentity) serverTLS(peer [32]byte) *tls.Config {
 	cfg := id.clientTLS(peer)
 	cfg.ClientAuth = tls.RequireAnyClientCert
 	return cfg

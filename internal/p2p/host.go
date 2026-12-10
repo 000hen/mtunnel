@@ -150,11 +150,9 @@ func Connect(ctx context.Context, h host.Host, info peer.AddrInfo, cfg Config) e
 	}
 
 	log.Println("Successfully connected to peer:", info.ID)
-	log.Println("Connected with the address(es):")
 	for _, conn := range h.Network().ConnsToPeer(info.ID) {
-		log.Println(" -", conn.RemoteMultiaddr().String())
+		log.Println(" -", conn.RemoteMultiaddr())
 	}
-
 	return nil
 }
 
@@ -201,11 +199,7 @@ func WaitForNetworkReady(ctx context.Context, h host.Host, timeout time.Duration
 		new(event.EvtLocalAddressesUpdated),
 	})
 	if err != nil {
-		log.Printf("Failed to subscribe to network events, waiting for fixed delay: %v", err)
-		select {
-		case <-time.After(timeout):
-		case <-ctx.Done():
-		}
+		log.Printf("Failed to subscribe to network events: %v", err)
 		return
 	}
 	defer sub.Close()
@@ -214,8 +208,10 @@ func WaitForNetworkReady(ctx context.Context, h host.Host, timeout time.Duration
 	defer timer.Stop()
 
 	for {
-		if hasReachableAddr(h) {
-			return
+		for _, addr := range h.Addrs() {
+			if _, err := addr.ValueForProtocol(ma.P_CIRCUIT); err == nil || manet.IsPublicAddr(addr) {
+				return
+			}
 		}
 
 		select {
@@ -224,27 +220,12 @@ func WaitForNetworkReady(ctx context.Context, h host.Host, timeout time.Duration
 		case <-timer.C:
 			log.Println("No dialable address before timeout; announcing anyway")
 			return
-		case ev, ok := <-sub.Out():
-			if !ok {
-				return
-			}
+		case ev := <-sub.Out():
 			if changed, isReachability := ev.(event.EvtLocalReachabilityChanged); isReachability {
 				log.Printf("Network reachability: %s", changed.Reachability)
 			}
 		}
 	}
-}
-
-func hasReachableAddr(h host.Host) bool {
-	for _, addr := range h.Addrs() {
-		if _, err := addr.ValueForProtocol(ma.P_CIRCUIT); err == nil {
-			return true
-		}
-		if manet.IsPublicAddr(addr) {
-			return true
-		}
-	}
-	return false
 }
 
 func LogAddrs(h host.Host) {

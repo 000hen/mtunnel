@@ -39,7 +39,7 @@ Both roles use the same binary. Omitting the `-token` flag starts host mode; pro
 ```
 
 - `-port` is the local port on the host that should receive forwarded traffic.
-- `-network` controls the socket type (`tcp` default, or `udp`). UDP is carried as length-prefixed datagrams over one tunnel stream per source flow, with idle flows reaped automatically.
+- `-network` controls the socket type (`tcp` default, or `udp`). Each local UDP source address becomes its own flow, keeping one source port toward the service for as long as it is active; idle flows are reaped automatically.
 - The process prints a base64-encoded connection token to stdout and also emits a JSON event for automation. Share this token with clients. The token carries the version of the build that issued it — see [Versions and compatibility](#versions-and-compatibility).
 
 ### Client mode (consume a forwarded service)
@@ -55,14 +55,16 @@ Both roles use the same binary. Omitting the `-token` flag starts host mode; pro
 
 ### Versions and compatibility
 
-Both peers must run the same tunnel generation. This build is **generation 2**, and
+Both peers must run the same tunnel generation. This build is **generation 3**, and
 the token it prints carries a version so a mismatch is reported as one:
 
 | Situation | What happens |
 | --- | --- |
 | Both peers on this build | Normal operation |
-| This client, token from an original (pre-versioning) host | The client refuses the token immediately, before any network activity: *"the token carries no version … upgrade the host"* |
-| Original client, token from this host | The token still decodes — the old build ignores the fields it does not know — and discovery and connection succeed, but every forwarded connection then fails: it asks for `/mtunnel/1.0.0` and this build serves `/mtunnel/2.0.0`. This is the one direction the old build cannot report clearly, which is why the version exists. Upgrade the client. |
+| This client, token from a generation-2 host | The client refuses the token immediately, before any network activity, naming the generation that produced it. Upgrade the host. |
+| Generation-2 client, token from this host | That client refuses the token as newer than it understands. Upgrade the client. |
+| This client, token from an original (pre-versioning) host | The client refuses the token immediately: *"the token carries no version … upgrade the host"* |
+| Original client, token from this host | The token still decodes, but every forwarded connection fails: it asks for `/mtunnel/1.0.0` and this build serves `/3.0.0` protocols. Upgrade the client. |
 | This client, token from a newer build | *"token version N is newer than this build's … upgrade the client"* |
 
 The split is deliberate. The libp2p protocol IDs moved with the generation so that
@@ -73,14 +75,18 @@ takes a new token version.
 
 ### Tunnel tiers
 
-Discovery, authentication, and signalling always go over libp2p. What carries the
-forwarded bytes is negotiated separately, once per peer session:
+Discovery, authentication, and signalling always go over libp2p. Forwarded traffic
+runs through a userspace TCP/IP stack on each side of the session, which exchanges
+IP packets over a negotiated tier. The tier only carries packets, so TCP and UDP
+work the same over every tier, and a connection survives the tier dropping packets
+for a while — for instance while libp2p moves a session from a relay to a direct
+connection.
 
-| Tier | Data plane | Needs |
+| Tier | Carries packets over | Needs |
 | --- | --- | --- |
-| `wireguard` | WireGuard (Noise-IK) over a directly punched UDP socket, terminating in an in-process netstack | A successful NAT punch |
-| `quic` | QUIC over that same punched socket — streams for `-network tcp`, DATAGRAM frames for `-network udp` | A successful NAT punch |
-| `libp2p` | Today's behaviour: one libp2p stream per forwarded connection, over a direct or relayed connection | Nothing extra; always available |
+| `wireguard` | WireGuard (Noise-IK) on a directly punched UDP socket | A successful NAT punch |
+| `quic` | QUIC DATAGRAM frames on that same punched socket | A successful NAT punch |
+| `libp2p` | One libp2p data stream per session, direct or relayed, reopened if libp2p resets it | Nothing extra; always available |
 
 The punch is a `pion/ice` exchange against public STUN servers, signalled over a
 dedicated libp2p stream. It is independent of libp2p's own DCUtR hole punching
@@ -95,8 +101,7 @@ its traffic over a direct WireGuard or QUIC path.
   upper tiers are skipped.
 - `wireguard` / `quic` — force that tier and fail the session if it cannot be
   established, instead of silently degrading. For isolating a tier during testing.
-- `libp2p` — skip the punch entirely and use libp2p streams, as before this
-  feature existed.
+- `libp2p` — skip the punch entirely and carry packets over libp2p.
 
 Both peers advertise what they support and independently intersect the two lists,
 so a forced mode on either side is enough to pin the result, and two incompatible
@@ -186,7 +191,7 @@ Host mode reads JSON messages from stdin and writes JSON status events to stdout
 
 Each event includes the action name plus auxiliary fields such as `token`, `addr`, `port`, `tier`, or `error` depending on context.
 
-A session also keeps a libp2p control link to its peer for its whole lifetime. Disconnecting a peer, or shutting down either side, sends a `Bye` over it so the other end stops promptly; if libp2p moves the session from a relay to a direct connection, the client reopens the link on `/mtunnel/control/2.0.0` and the session carries on.
+A session also keeps a libp2p control link to its peer for its whole lifetime. Disconnecting a peer, or shutting down either side, sends a `Bye` over it so the other end stops promptly; if libp2p moves the session from a relay to a direct connection, the client reopens the link on `/mtunnel/control/3.0.0` and the session carries on.
 
 ## Development
 
@@ -196,11 +201,11 @@ A session also keeps a libp2p control link to its peer for its whole lifetime. D
   run the real fallback ladder over a loopback socket pair with only the NAT punch
   substituted. Run them with `-race`, since most of that code is concurrent.
 - Golden tests pin every wire format (token, negotiate and control frames,
-  flowmux, QUIC fragments, UDP framing). A change that breaks one breaks
+  floor packet framing, cascade order). A change that breaks one breaks
   compatibility between builds.
 - Carriers sit behind one interface in `internal/carrier`: adding one is a file
-  implementing `carrier.Carrier` plus an entry in `carrier.All`, whose order is
-  the cascade order. Forwarded networks work the same way in `internal/endpoint`:
+  implementing `carrier.Carrier`, which owns its credential, plus an entry in
+  `carrier`'s `registry`, whose order is the cascade order. Forwarded networks work the same way in `internal/endpoint`:
   a file implementing `endpoint.Endpoint` plus an entry in its `endpoints` map.
 - Control events use stdout. Diagnostic JSON logs use stderr so test runs can
   capture them independently.

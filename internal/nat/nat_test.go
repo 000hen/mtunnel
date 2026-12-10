@@ -2,7 +2,6 @@ package nat
 
 import (
 	"context"
-	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -142,31 +141,6 @@ func TestParseSTUNServers(t *testing.T) {
 	}
 }
 
-func TestCredentialsValid(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name string
-		in   Credentials
-		want bool
-	}{
-		{name: "complete", in: Credentials{Ufrag: "u", Pwd: "p", Candidates: []string{"c"}}, want: true},
-		{name: "zero value", in: Credentials{}, want: false},
-		{name: "missing ufrag", in: Credentials{Pwd: "p", Candidates: []string{"c"}}, want: false},
-		{name: "missing password", in: Credentials{Ufrag: "u", Candidates: []string{"c"}}, want: false},
-		// A peer whose own gathering failed still sends credentials so both sides stay
-		// in lockstep; the receiver detects it here and skips the attempt.
-		{name: "no candidates", in: Credentials{Ufrag: "u", Pwd: "p"}, want: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			if got := tt.in.Valid(); got != tt.want {
-				t.Errorf("Credentials%+v.Valid() = %v, want %v", tt.in, got, tt.want)
-			}
-		})
-	}
-}
-
 func TestNewGathersLocalCandidates(t *testing.T) {
 	agent, err := New(context.Background(), offlineConfig())
 	if err != nil {
@@ -175,7 +149,7 @@ func TestNewGathersLocalCandidates(t *testing.T) {
 	t.Cleanup(func() { _ = agent.Close() })
 
 	local := agent.Local()
-	if !local.Valid() {
+	if local.Ufrag == "" || local.Pwd == "" || len(local.Candidates) == 0 {
 		t.Fatalf("gathered credentials are incomplete: %+v", local)
 	}
 	// Every candidate must survive a round trip through the wire form, since that is
@@ -207,12 +181,12 @@ func TestAddRemoteRejectsUnusable(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = agent.Close() })
 
-			if err := agent.AddRemote(tt.remote); !errors.Is(err, ErrNoRemote) {
-				t.Fatalf("AddRemote error = %v, want ErrNoRemote", err)
+			if err := agent.AddRemote(tt.remote); err == nil {
+				t.Fatal("AddRemote accepted unusable credentials")
 			}
 			// Connect must refuse rather than block on checks that cannot succeed.
-			if _, err := agent.Connect(context.Background(), true); !errors.Is(err, ErrNoRemote) {
-				t.Fatalf("Connect error = %v, want ErrNoRemote", err)
+			if _, err := agent.Connect(context.Background(), true); err == nil {
+				t.Fatal("Connect succeeded without usable remote credentials")
 			}
 		})
 	}
@@ -246,23 +220,19 @@ func TestPunchLoopback(t *testing.T) {
 	}
 
 	type result struct {
-		conn interface {
-			Read([]byte) (int, error)
-			Write([]byte) (int, error)
-			SetDeadline(time.Time) error
-		}
+		sub *Substrate
 		err error
 	}
 	// Both sides must be in checks concurrently: neither completes alone.
 	clientOut := make(chan result, 1)
 	hostOut := make(chan result, 1)
 	go func() {
-		conn, err := client.Connect(ctx, true) // client is always the controlling side
-		clientOut <- result{conn, err}
+		sub, err := client.Connect(ctx, true) // client is always the controlling side
+		clientOut <- result{sub, err}
 	}()
 	go func() {
-		conn, err := host.Connect(ctx, false)
-		hostOut <- result{conn, err}
+		sub, err := host.Connect(ctx, false)
+		hostOut <- result{sub, err}
 	}()
 
 	clientRes := <-clientOut
@@ -272,16 +242,12 @@ func TestPunchLoopback(t *testing.T) {
 	}
 
 	// A nominated pair is not proof of a usable path; move a payload over it.
-	deadline := time.Now().Add(10 * time.Second)
-	_ = clientRes.conn.SetDeadline(deadline)
-	_ = hostRes.conn.SetDeadline(deadline)
-
 	want := []byte("punched")
-	if _, err := clientRes.conn.Write(want); err != nil {
+	if _, err := clientRes.sub.Lease().Write(want); err != nil {
 		t.Fatalf("write over punched conn: %v", err)
 	}
 	got := make([]byte, len(want)+8)
-	n, err := hostRes.conn.Read(got)
+	n, err := readWithin(t, hostRes.sub.Lease(), got)
 	if err != nil {
 		t.Fatalf("read over punched conn: %v", err)
 	}
