@@ -16,7 +16,7 @@ Client — listen locally (`-port 0` picks a free port) and tunnel to the host:
 ./tunnel.exe -token <TOKEN> -port 0
 ```
 
-The network type travels in the token. Both peers must run the same protocol generation (this build is generation 3); a mismatched token is rejected with an upgrade message.
+The network type travels in the token. Both peers must run the same protocol generation (this build is generation 3). This build rejects a token from another generation before connecting, with an upgrade message. An original pre-versioning client cannot detect a newer token and fails only when it connects.
 
 ### Flags
 
@@ -62,7 +62,7 @@ libp2p always handles discovery (Kademlia DHT), authentication, and signalling. 
 
 Because a tier only carries packets, TCP and UDP work the same on every tier, and connections survive the tier dropping packets for a while, such as during a relay-to-direct migration.
 
-The punch is a `pion/ice` exchange against public STUN servers, independent of libp2p's own hole punching. In `auto` mode the peers try WireGuard, then QUIC on the same socket, then fall back to libp2p. Forcing `wireguard` or `quic` fails instead of degrading; `libp2p` skips the punch. Each session logs `tunnel_tier_selected` and a `tunnel_tier_fallback` for every tier that did not come up.
+The punch is a `pion/ice` exchange against public STUN servers, independent of libp2p's own hole punching. In `auto` mode the peers try WireGuard, then QUIC on the same socket, then fall back to libp2p. Forcing `wireguard` or `quic` fails instead of degrading; `libp2p` skips the punch. Each side logs `tunnel_tier_selected` once a session settles. Each failed tier handshake logs a `tunnel_tier_fallback`. A failed punch logs a single `punch-failed` fallback, since it rules out every upper tier at once.
 
 ## Development
 
