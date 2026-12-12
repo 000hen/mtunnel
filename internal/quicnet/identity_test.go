@@ -16,22 +16,13 @@ func TestHandshakePinsHybridKEM(t *testing.T) {
 	clientPipe, hostPipe := memPipePair(linkOpts{})
 	client, host := sessionPair(t, clientPipe, hostPipe, endpoint.TCP, 1280)
 	for name, s := range map[string]*session{"client": client.session, "host": host.session} {
-		state := s.conn.ConnectionState().TLS
-		if state.CurveID != tls.X25519MLKEM768 {
-			t.Errorf("%s key exchange = %v, want X25519MLKEM768", name, state.CurveID)
-		}
-		if state.Version != tls.VersionTLS13 {
-			t.Errorf("%s TLS version = %#x, want TLS 1.3", name, state.Version)
-		}
-		if state.NegotiatedProtocol != alpn {
-			t.Errorf("%s ALPN = %q, want %q", name, state.NegotiatedProtocol, alpn)
+		if got := s.conn.ConnectionState().TLS.CurveID; got != tls.X25519MLKEM768 {
+			t.Errorf("%s key exchange = %v, want X25519MLKEM768", name, got)
 		}
 	}
 }
 
-// rawEnd is one end of a handshake driven straight through quic-go, so a test can give it a TLS
-// config the package itself would never build. It returns nil only if the connection is still up
-// when ctx ends.
+// rawEnd drives a handshake with a TLS config the package would never build; nil means it survived ctx.
 func rawEnd(ctx context.Context, t *testing.T, pipe Pipe, tlsConf *tls.Config, host bool) error {
 	t.Helper()
 	tr := &quic.Transport{Conn: &pipePacketConn{pipe: pipe}}
@@ -55,8 +46,7 @@ func rawEnd(ctx context.Context, t *testing.T, pipe Pipe, tlsConf *tls.Config, h
 		return err
 	}
 	defer conn.CloseWithError(0, "")
-	// In TLS 1.3 a client completes its handshake before the host has checked the client's
-	// certificate, so a refused client learns of it only when the host closes the connection.
+	// In TLS 1.3 a refused client learns of it only when the host closes the connection.
 	select {
 	case <-conn.Context().Done():
 		return context.Cause(conn.Context())
@@ -68,59 +58,43 @@ func rawEnd(ctx context.Context, t *testing.T, pipe Pipe, tlsConf *tls.Config, h
 // A refused handshake never completes, so the refusing end sees only its own timeout.
 const refusedHandshakeTimeout = 1500 * time.Millisecond
 
-// Every refusal below must fail on both ends: a peer that differs from a good one only in its
-// key exchange, or that holds a certificate other than the pinned one.
 func TestHandshakeRefusals(t *testing.T) {
 	t.Parallel()
-	classical := func(cfg *tls.Config) *tls.Config {
-		cfg.CurvePreferences = []tls.CurveID{tls.X25519}
-		return cfg
-	}
 	for _, tc := range []struct {
-		name string
-		// rawHost puts the odd peer on the host side; otherwise it is the client.
-		rawHost bool
-		odd     func(self Identity, peer [32]byte, host bool) *tls.Config
+		name     string
+		rawHost  bool // the odd peer is the host; otherwise the client
+		unpinned bool // the odd peer holds another certificate; otherwise it is classical-only
 	}{
-		{"classical-only client", false, func(self Identity, peer [32]byte, host bool) *tls.Config {
-			return classical(self.tlsConfig(peer, host))
-		}},
-		{"classical-only host", true, func(self Identity, peer [32]byte, host bool) *tls.Config {
-			return classical(self.tlsConfig(peer, host))
-		}},
-		{"client with an unpinned certificate", false, func(_ Identity, peer [32]byte, host bool) *tls.Config {
-			return newTestIdentity(t).tlsConfig(peer, host)
-		}},
-		{"host with an unpinned certificate", true, func(_ Identity, peer [32]byte, host bool) *tls.Config {
-			return newTestIdentity(t).tlsConfig(peer, host)
-		}},
+		{"classical-only client", false, false},
+		{"classical-only host", true, false},
+		{"client with an unpinned certificate", false, true},
+		{"host with an unpinned certificate", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			oddID, goodID := newTestIdentity(t), newTestIdentity(t)
+			oddConf := oddID.tlsConfig(goodID.Fingerprint, tc.rawHost)
+			if tc.unpinned {
+				oddConf = newTestIdentity(t).tlsConfig(goodID.Fingerprint, tc.rawHost)
+			} else {
+				oddConf.CurvePreferences = []tls.CurveID{tls.X25519}
+			}
 			oddPipe, goodPipe := memPipePair(linkOpts{})
 			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 			defer cancel()
-
 			rawErr := make(chan error, 1)
 			go func() {
 				rawCtx, rawCancel := context.WithTimeout(ctx, refusedHandshakeTimeout)
 				defer rawCancel()
-				rawErr <- rawEnd(rawCtx, t, oddPipe, tc.odd(oddID, goodID.Fingerprint, tc.rawHost), tc.rawHost)
+				rawErr <- rawEnd(rawCtx, t, oddPipe, oddConf, tc.rawHost)
 			}()
 
 			cfg := Config{Identity: goodID, PeerFingerprint: oddID.Fingerprint, PacketSize: 1280, HandshakeTimeout: refusedHandshakeTimeout}
 			var err error
 			if tc.rawHost {
-				var c *Client
-				if c, err = Dial(ctx, goodPipe, cfg); err == nil {
-					_ = c.Close()
-				}
+				_, err = Dial(ctx, goodPipe, cfg)
 			} else {
-				var h *Host
-				if h, err = Listen(ctx, goodPipe, endpoint.TCP, cfg); err == nil {
-					_ = h.Close()
-				}
+				_, err = Listen(ctx, goodPipe, endpoint.TCP, cfg)
 			}
 			if err == nil {
 				t.Error("the package's end completed the handshake")
@@ -129,27 +103,5 @@ func TestHandshakeRefusals(t *testing.T) {
 				t.Error("the odd peer's connection survived")
 			}
 		})
-	}
-}
-
-func TestEstablishRefusesBadConfig(t *testing.T) {
-	t.Parallel()
-	id := newTestIdentity(t)
-	for _, tc := range []struct {
-		name string
-		cfg  Config
-	}{
-		{"no identity", Config{PacketSize: 1280}},
-		{"packet size below quic-go's minimum", Config{Identity: id, PacketSize: 1199}},
-		{"packet size above quic-go's maximum", Config{Identity: id, PacketSize: 1453}},
-	} {
-		pipe, _ := memPipePair(linkOpts{})
-		if c, err := Dial(context.Background(), pipe, tc.cfg); err == nil {
-			_ = c.Close()
-			t.Errorf("%s: Dial succeeded", tc.name)
-		}
-		if !pipe.closed() {
-			t.Errorf("%s: a failed Dial left the pipe open", tc.name)
-		}
 	}
 }

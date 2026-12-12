@@ -183,7 +183,8 @@ func punched[S io.Closer](ctx context.Context, n negotiator, rw io.ReadWriter, c
 	if err != nil {
 		return none, "punch-failed", err
 	}
-	timeout := EffectiveHandshakeTimeout(n.opts.HandshakeTimeout, peer.HandshakeTimeout)
+	// Both wait out the longer bound, so neither gives up on a handshake the other is still running.
+	timeout := max(n.opts.HandshakeTimeout, peer.HandshakeTimeout)
 	s, err = establish(ctx, quicnet.ConnPipe(conn), n.quicConfig(peer.Fingerprint, punchPacketSize, timeout))
 	established := err == nil
 	if err = settle(ctx, rw, err); err != nil {
@@ -217,7 +218,8 @@ func settle(ctx context.Context, rw io.ReadWriter, handshakeErr error) error {
 // punch is lockstep: each side knows only its own ICE verdict, so both swap an Outcome after every
 // attempt and keep a conn only if both landed one.
 func (n negotiator) punch(ctx context.Context, rw io.ReadWriter, controlling bool, peerID string, peerAttempts uint8) (net.Conn, error) {
-	attempts := EffectivePunchAttempts(n.opts.PunchAttempts, peerAttempts)
+	// Both use the smaller request, zero meaning one, so they retry in lockstep.
+	attempts := min(max(n.opts.PunchAttempts, 1), max(peerAttempts, 1))
 	for attempt := uint8(1); ; attempt++ {
 		agent, conn, err := n.punchOnce(ctx, rw, controlling)
 		if errors.Is(err, errNegotiateStream) {

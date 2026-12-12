@@ -60,17 +60,6 @@ type Outcome struct {
 	OK bool
 }
 
-// Both sides use the smaller request, zero meaning one, so they retry in lockstep.
-func EffectivePunchAttempts(local, peer uint8) uint8 {
-	return min(max(local, 1), max(peer, 1))
-}
-
-// Both sides wait out the longer handshake bound, so neither gives up on a handshake the other is
-// still running.
-func EffectiveHandshakeTimeout(local, peer time.Duration) time.Duration {
-	return max(local, peer)
-}
-
 // swap sends before it receives, so the stream must buffer one frame (net.Pipe deadlocks). After a
 // context error the caller must reset the stream and never use it for negotiation again.
 func swap(ctx context.Context, rw io.ReadWriter, local message, peer decoder) error {

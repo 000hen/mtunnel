@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,97 +18,73 @@ import (
 
 func TestSelectAddresses(t *testing.T) {
 	t.Parallel()
-	direct := ma.StringCast("/ip4/203.0.113.1/tcp/4001")
+	tcp := ma.StringCast("/ip4/203.0.113.1/tcp/4001")
+	quic := ma.StringCast("/ip4/203.0.113.1/udp/4001/quic-v1")
 	relay := ma.StringCast("/ip4/198.51.100.1/tcp/4001/p2p-circuit")
-	info := peer.AddrInfo{ID: "12D3KooWTarget", Addrs: []ma.Multiaddr{direct, relay}}
-
-	t.Run("direct modes preserve all discovered addresses", func(t *testing.T) {
-		t.Parallel()
-		got, err := selectAddresses(info, ConnectionDirectFirst, TransportDefault)
-		if err != nil {
-			t.Fatal(err)
+	all := []ma.Multiaddr{tcp, quic, relay}
+	for _, tc := range []struct {
+		connection ConnectionMode
+		transport  TransportMode
+		addrs      []ma.Multiaddr
+		want       []ma.Multiaddr // nil: refused
+	}{
+		{ConnectionDirectFirst, TransportDefault, all, all},
+		{ConnectionDirectOnly, TransportQUIC, all, []ma.Multiaddr{quic}},
+		{ConnectionDirectFirst, TransportTCP, all, []ma.Multiaddr{tcp}},
+		{ConnectionRelayOnly, TransportDefault, all, []ma.Multiaddr{relay}},
+		{ConnectionRelayOnly, TransportDefault, []ma.Multiaddr{tcp, quic}, nil},
+	} {
+		got, err := selectAddresses(peer.AddrInfo{ID: "12D3KooWTarget", Addrs: tc.addrs}, tc.connection, tc.transport)
+		if tc.want == nil {
+			if err == nil {
+				t.Errorf("%s/%s over %v = %v, want an error", tc.connection, tc.transport, tc.addrs, got.Addrs)
+			}
+			continue
 		}
-		if len(got.Addrs) != 2 {
-			t.Fatalf("got %d addresses, want 2", len(got.Addrs))
+		if err != nil || !slices.EqualFunc(got.Addrs, tc.want, ma.Multiaddr.Equal) {
+			t.Errorf("%s/%s = %v, %v; want %v", tc.connection, tc.transport, got.Addrs, err, tc.want)
 		}
-	})
-
-	t.Run("relay only filters direct addresses", func(t *testing.T) {
-		t.Parallel()
-		got, err := selectAddresses(info, ConnectionRelayOnly, TransportDefault)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(got.Addrs) != 1 || !got.Addrs[0].Equal(relay) {
-			t.Fatalf("got %v, want only %s", got.Addrs, relay)
-		}
-	})
-
-	t.Run("relay only fails clearly without relay address", func(t *testing.T) {
-		t.Parallel()
-		_, err := selectAddresses(peer.AddrInfo{ID: info.ID, Addrs: []ma.Multiaddr{direct}}, ConnectionRelayOnly, TransportDefault)
-		if err == nil {
-			t.Fatal("selectAddresses unexpectedly succeeded")
-		}
-	})
+	}
 }
 
-func TestRelayCandidatesRejectsIncompleteAddress(t *testing.T) {
+func TestRelayAddressNeedsPeerID(t *testing.T) {
 	t.Parallel()
 	if _, err := relayCandidates([]string{"/ip4/198.51.100.1/tcp/4001"}); err == nil {
-		t.Fatal("relayCandidates unexpectedly accepted an address without a peer ID")
+		t.Fatal("a relay address without /p2p was accepted")
 	}
 }
 
-func TestDefaultTransportIsTLSOverTCPAndQUIC(t *testing.T) {
+// Noise was dropped, so a Noise-only peer must not connect.
+func TestDefaultTransportIsTLSOnlyOverTCPAndQUIC(t *testing.T) {
 	t.Parallel()
-	dialer, listener := newLoopbackHost(t), newLoopbackHost(t)
-	for _, h := range []host.Host{dialer, listener} {
-		for _, addr := range h.Addrs() {
-			if got := transportOf(addr); got != "tcp" && got != "udp/quic-v1" {
-				t.Errorf("host advertises %s, want only tcp or quic-v1", addr)
-			}
+	listener := newLoopbackHost(t)
+	for _, addr := range listener.Addrs() {
+		if got := transportOf(addr); got != "tcp" && got != "udp/quic-v1" {
+			t.Errorf("host advertises %s, want only tcp or quic-v1", addr)
 		}
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := dialer.Connect(ctx, peer.AddrInfo{ID: listener.ID(), Addrs: tcpAddrs(listener)}); err != nil {
+	noiseOnly, err := libp2p.New(libp2p.NoTransports, libp2p.Transport(libp2ptcp.NewTCPTransport), libp2p.Security(noise.ID, noise.New), libp2p.NoListenAddrs)
+	if err != nil {
 		t.Fatal(err)
 	}
-	conns := dialer.Network().ConnsToPeer(listener.ID())
-	if len(conns) == 0 {
-		t.Fatal("no connection after Connect")
+	t.Cleanup(func() { noiseOnly.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	target := peer.AddrInfo{ID: listener.ID(), Addrs: tcpAddrs(listener)}
+	if err := noiseOnly.Connect(ctx, target); err == nil {
+		t.Error("Noise-only peer connected to the default host")
 	}
-	for _, conn := range conns {
+	dialer := newLoopbackHost(t)
+	if err := dialer.Connect(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	for _, conn := range dialer.Network().ConnsToPeer(listener.ID()) {
 		if got := conn.ConnState().Security; got != libp2ptls.ID {
 			t.Errorf("connection security = %q, want %q", got, libp2ptls.ID)
 		}
 	}
 }
 
-func TestDefaultTransportRefusesNoise(t *testing.T) {
-	t.Parallel()
-	listener := newLoopbackHost(t)
-	dialer, err := libp2p.New(
-		libp2p.NoTransports,
-		libp2p.Transport(libp2ptcp.NewTCPTransport),
-		libp2p.Security(noise.ID, noise.New),
-		libp2p.NoListenAddrs,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { dialer.Close() })
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := dialer.Connect(ctx, peer.AddrInfo{ID: listener.ID(), Addrs: tcpAddrs(listener)}); err == nil {
-		t.Fatal("Noise-only peer connected to the default host")
-	}
-}
-
-// newLoopbackHost builds a production default-transport host whose listen addresses are moved to loopback.
 func newLoopbackHost(t *testing.T) host.Host {
 	t.Helper()
 	toLoopback := strings.NewReplacer("/ip4/0.0.0.0/", "/ip4/127.0.0.1/", "/ip6/::/", "/ip6/::1/")

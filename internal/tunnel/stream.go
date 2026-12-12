@@ -80,8 +80,9 @@ func (sl *slot[S]) peek() (s S, closed bool) {
 	return sl.cur, sl.closed
 }
 
-// wait returns the current stream, waiting out a gap; ok is false once the slot is shut.
-func (sl *slot[S]) wait() (s S, ok bool) {
+// wait returns the current stream, waiting out a gap; ok is false once the slot is shut or
+// cancel is closed. A nil cancel waits until the slot is shut.
+func (sl *slot[S]) wait(cancel <-chan struct{}) (s S, ok bool) {
 	var none S
 	for {
 		sl.mu.Lock()
@@ -93,7 +94,11 @@ func (sl *slot[S]) wait() (s S, ok bool) {
 		case s != none:
 			return s, true
 		}
-		<-changed
+		select {
+		case <-changed:
+		case <-cancel:
+			return none, false
+		}
 	}
 }
 

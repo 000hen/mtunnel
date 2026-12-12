@@ -89,10 +89,11 @@ JSON events on stdout are for an external supervisor; logs go to stderr.
 - The punched conn drops writes that look like STUN: pion refuses to send them, and a write error would end the QUIC connection, while a drop is only retransmitted.
 - A TCP forward closes both sides on any copy error or cancellation; only EOF half-closes.
 - UDP flows: removal checks flow identity, not just address; a datagram reader never blocks on one slow flow; the host dials its local service over `udp4`, since `localhost` resolves to `::1` first and UDP never falls back.
+- The floor has one writer, which drains every packet queued since its last write in a single stream `Write`, so frames are never interleaved and a burst costs one syscall. `Send` blocks once 256 KiB is queued, so a stalled stream still holds QUIC back.
 
 ## Testing
 
-Stdlib `testing`, table-driven, always `-race`. Nothing needs a real network: quicnet runs real QUIC over in-memory pipes (lossy and reordering) and loopback UDP, fragments get goldens, randomized permutation tests, and a fuzz target, negotiation runs the production flow with only the punch injected, and the floor and control link run over a libp2p mocknet.
+Tests check how the flow behaves through its surfaces (negotiation, session handlers, pipes, endpoints, events), never how the code is built. Stdlib `testing`, table-driven, always `-race`. Nothing needs a real network: quicnet runs real QUIC over in-memory pipes (lossy and reordering), fragments get goldens, randomized permutation tests, and a fuzz target, negotiation runs the production flow over loopback UDP with only the punch injected, and the floor and control link run over a libp2p mocknet.
 
 Goldens pin every wire format: token, `Hello` / `Outcome` / `Bye` and floor frames, path bits, fragment frames, the stream open marker, and the TLS and QUIC parameters. If a refactor changes one, it changes the wire.
 

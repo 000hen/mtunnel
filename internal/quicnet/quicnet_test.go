@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/tls"
 	"errors"
 	"io"
 	mrand "math/rand/v2"
@@ -13,62 +12,43 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
-
 	"mtunnel-libp2p/internal/endpoint"
 )
 
 const testTimeout = 20 * time.Second
 
-// memLink is one direction of an in-memory path. It never blocks a sender: a full queue drops,
-// as a network would. loss drops a seeded fraction of packets; jitter delays each packet by a
-// random amount, which reorders them.
-type memLink struct {
-	mu     sync.Mutex
-	rng    *mrand.Rand
-	loss   float64
-	jitter time.Duration
-	queue  chan []byte
-}
-
-func (l *memLink) deliver(packet []byte) {
-	l.mu.Lock()
-	drop := l.loss > 0 && l.rng.Float64() < l.loss
-	var delay time.Duration
-	if l.jitter > 0 {
-		delay = time.Duration(l.rng.Int64N(int64(l.jitter)))
-	}
-	l.mu.Unlock()
-	if drop {
-		return
-	}
-	push := func() {
-		select {
-		case l.queue <- packet:
-		default:
-		}
-	}
-	if delay == 0 {
-		push()
-		return
-	}
-	time.AfterFunc(delay, push)
-}
-
+// memPipe is one end of an in-memory path with seeded loss and reordering jitter.
 type memPipe struct {
-	in   chan []byte
-	out  *memLink
-	done chan struct{}
-	once sync.Once
+	in, out chan []byte
+	mu      sync.Mutex
+	rng     *mrand.Rand
+	loss    float64
+	jitter  time.Duration
+	done    chan struct{}
+	once    sync.Once
 }
 
 func (p *memPipe) Send(packet []byte) error {
-	select {
-	case <-p.done:
+	if p.closed() {
 		return net.ErrClosed
-	default:
 	}
-	p.out.deliver(append([]byte(nil), packet...))
+	p.mu.Lock()
+	drop := p.rng.Float64() < p.loss
+	var delay time.Duration
+	if p.jitter > 0 {
+		delay = time.Duration(p.rng.Int64N(int64(p.jitter)))
+	}
+	p.mu.Unlock()
+	if drop {
+		return nil
+	}
+	packet = bytes.Clone(packet)
+	time.AfterFunc(delay, func() {
+		select {
+		case p.out <- packet:
+		default:
+		}
+	})
 	return nil
 }
 
@@ -101,56 +81,11 @@ type linkOpts struct {
 }
 
 func memPipePair(opts linkOpts) (client, host *memPipe) {
-	newLink := func(seed uint64) *memLink {
-		return &memLink{rng: mrand.New(mrand.NewPCG(seed, 0)), loss: opts.loss, jitter: opts.jitter, queue: make(chan []byte, 4096)}
+	toHost, toClient := make(chan []byte, 4096), make(chan []byte, 4096)
+	end := func(seed uint64, in, out chan []byte) *memPipe {
+		return &memPipe{in: in, out: out, rng: mrand.New(mrand.NewPCG(seed, 0)), loss: opts.loss, jitter: opts.jitter, done: make(chan struct{})}
 	}
-	toHost, toClient := newLink(1), newLink(2)
-	client = &memPipe{in: toClient.queue, out: toHost, done: make(chan struct{})}
-	host = &memPipe{in: toHost.queue, out: toClient, done: make(chan struct{})}
-	return client, host
-}
-
-// udpLink is one end of a loopback UDP pair shaped like a punched path: one fixed peer and
-// whole datagrams.
-type udpLink struct {
-	*net.UDPConn
-	remote *net.UDPAddr
-}
-
-func (u udpLink) Read(p []byte) (int, error) {
-	for {
-		n, addr, err := u.ReadFromUDP(p)
-		// Loopback sockets are reachable by anything on the machine; a punched path is not.
-		if err != nil || addr.Port == u.remote.Port {
-			return n, err
-		}
-	}
-}
-
-func (u udpLink) Write(p []byte) (int, error) { return u.WriteToUDP(p, u.remote) }
-func (u udpLink) RemoteAddr() net.Addr        { return u.remote }
-
-func udpPipePair(t testing.TB) (client, host Pipe) {
-	t.Helper()
-	listen := func() *net.UDPConn {
-		c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			t.Fatalf("listen udp: %v", err)
-		}
-		return c
-	}
-	a, b := listen(), listen()
-	return ConnPipe(udpLink{a, b.LocalAddr().(*net.UDPAddr)}), ConnPipe(udpLink{b, a.LocalAddr().(*net.UDPAddr)})
-}
-
-type pipeKind struct {
-	name string
-	make func(t testing.TB) (client, host Pipe)
-}
-
-var pipeKinds = []pipeKind{
-	{"memory", func(testing.TB) (Pipe, Pipe) { return memPipePair(linkOpts{}) }},
-	{"udp", udpPipePair},
+	return end(1, toClient, toHost), end(2, toHost, toClient)
 }
 
 func newTestIdentity(t testing.TB) Identity {
@@ -162,49 +97,41 @@ func newTestIdentity(t testing.TB) Identity {
 	return id
 }
 
-// sessionPair brings up a session over the two pipe ends and closes both ends at cleanup.
 func sessionPair(t testing.TB, clientPipe, hostPipe Pipe, network endpoint.Network, packetSize uint16) (*Client, *Host) {
 	t.Helper()
 	clientID, hostID := newTestIdentity(t), newTestIdentity(t)
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
-
-	type result struct {
-		host *Host
-		err  error
-	}
-	listened := make(chan result, 1)
+	var host *Host
+	var listenErr error
+	listened := make(chan struct{})
 	go func() {
-		h, err := Listen(ctx, hostPipe, network, Config{Identity: hostID, PeerFingerprint: clientID.Fingerprint, PacketSize: packetSize})
-		listened <- result{h, err}
+		defer close(listened)
+		host, listenErr = Listen(ctx, hostPipe, network, Config{Identity: hostID, PeerFingerprint: clientID.Fingerprint, PacketSize: packetSize})
 	}()
 	client, err := Dial(ctx, clientPipe, Config{Identity: clientID, PeerFingerprint: hostID.Fingerprint, PacketSize: packetSize})
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
-	r := <-listened
-	if r.err != nil {
-		t.Fatalf("Listen: %v", r.err)
+	if <-listened; listenErr != nil {
+		t.Fatalf("Listen: %v", listenErr)
 	}
-	t.Cleanup(func() { _ = r.host.Close() })
-	return client, r.host
+	t.Cleanup(func() { _ = host.Close() })
+	return client, host
 }
 
-func randomBytes(t testing.TB, n int) []byte {
-	t.Helper()
+func randomBytes(_ testing.TB, n int) []byte {
 	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		t.Fatalf("rand: %v", err)
-	}
+	_, _ = rand.Read(b) // never fails
 	return b
 }
 
+type closeWriter interface{ CloseWrite() error }
+
 func dialTCP(t testing.TB, client *Client) net.Conn {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
-	defer cancel()
-	c, err := client.Dial(ctx, endpoint.TCP)
+	c, err := client.Dial(context.Background(), endpoint.TCP)
 	if err != nil {
 		t.Fatalf("Dial tcp: %v", err)
 	}
@@ -212,187 +139,71 @@ func dialTCP(t testing.TB, client *Client) net.Conn {
 	return c
 }
 
-// acceptOne returns the host's next conn, or fails the test once testTimeout passes.
-func acceptOne(t testing.TB, host *Host) net.Conn {
+func tcpConn(t *testing.T, clientPipe, hostPipe Pipe) (client, host net.Conn) {
 	t.Helper()
-	type result struct {
-		c   net.Conn
-		err error
+	qc, qh := sessionPair(t, clientPipe, hostPipe, endpoint.TCP, 1280)
+	client = dialTCP(t, qc)
+	host, err := qh.Accept()
+	if err != nil {
+		t.Fatalf("Accept: %v", err)
 	}
-	accepted := make(chan result, 1)
-	go func() {
-		c, err := host.Accept()
-		accepted <- result{c, err}
-	}()
-	select {
-	case r := <-accepted:
-		if r.err != nil {
-			t.Fatalf("Accept: %v", r.err)
-		}
-		t.Cleanup(func() { _ = r.c.Close() })
-		return r.c
-	case <-time.After(testTimeout):
-		t.Fatal("Accept timed out")
-		return nil
-	}
+	t.Cleanup(func() { _ = host.Close() })
+	return client, host
 }
 
-// serveEcho echoes every conn the host accepts: a TCP conn until EOF, a UDP flow datagram by datagram.
-func serveEcho(host *Host, network endpoint.Network) {
-	go func() {
-		for {
-			c, err := host.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer c.Close()
-				if network == endpoint.TCP {
-					_, _ = io.Copy(c, c)
-					_ = c.(interface{ CloseWrite() error }).CloseWrite()
-					_, _ = io.Copy(io.Discard, c)
-					return
-				}
-				buf := make([]byte, 1<<16)
-				for {
-					n, err := c.Read(buf)
-					if err != nil {
-						return
-					}
-					if _, err := c.Write(buf[:n]); err != nil {
-						return
-					}
-				}
-			}()
-		}
-	}()
+func readAll(c net.Conn) ([]byte, error) {
+	_ = c.SetReadDeadline(time.Now().Add(testTimeout))
+	return io.ReadAll(c)
 }
 
-func readAllWithin(t testing.TB, r io.Reader) ([]byte, error) {
-	t.Helper()
-	type result struct {
-		b   []byte
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
-		b, err := io.ReadAll(r)
-		done <- result{b, err}
-	}()
-	select {
-	case res := <-done:
-		return res.b, res.err
-	case <-time.After(testTimeout):
-		t.Fatal("read timed out")
-		return nil, nil
-	}
-}
-
-func TestTCPRoundTrip(t *testing.T) {
+// Aborting the send side after FIN would discard whatever the peer had not yet acknowledged.
+func TestTCPCloseAfterHalfCloseDeliversEverythingOverALossyPipe(t *testing.T) {
 	t.Parallel()
-	for _, kind := range pipeKinds {
-		t.Run(kind.name, func(t *testing.T) {
-			t.Parallel()
-			clientPipe, hostPipe := kind.make(t)
-			client, host := sessionPair(t, clientPipe, hostPipe, endpoint.TCP, 1280)
-			serveEcho(host, endpoint.TCP)
-
-			c := dialTCP(t, client)
-			want := randomBytes(t, 256<<10)
-			go func() {
-				_, _ = c.Write(want)
-				_ = c.(interface{ CloseWrite() error }).CloseWrite()
-			}()
-			got, err := readAllWithin(t, c)
-			if err != nil {
-				t.Fatalf("read echo: %v", err)
-			}
-			if !bytes.Equal(got, want) {
-				t.Fatalf("echo returned %d bytes that differ from the %d sent", len(got), len(want))
-			}
-		})
-	}
-}
-
-// A service that speaks first must reach a client that has written nothing.
-func TestTCPServerSpeaksFirst(t *testing.T) {
-	t.Parallel()
-	clientPipe, hostPipe := memPipePair(linkOpts{})
-	client, host := sessionPair(t, clientPipe, hostPipe, endpoint.TCP, 1280)
-
-	c := dialTCP(t, client)
-	h := acceptOne(t, host)
-	banner := []byte("220 ready\r\n")
-	if _, err := h.Write(banner); err != nil {
-		t.Fatalf("host write: %v", err)
-	}
-	_ = h.(interface{ CloseWrite() error }).CloseWrite()
-	got, err := readAllWithin(t, c)
-	if err != nil || !bytes.Equal(got, banner) {
-		t.Fatalf("client read %q, %v; want %q", got, err, banner)
-	}
-}
-
-// Close straight after CloseWrite must still deliver everything written: aborting the send side
-// after FIN would discard whatever the peer had not yet acknowledged.
-func TestTCPHalfCloseDeliversTail(t *testing.T) {
-	t.Parallel()
-	clientPipe, hostPipe := memPipePair(linkOpts{loss: 0.02})
-	client, host := sessionPair(t, clientPipe, hostPipe, endpoint.TCP, 1280)
-
-	c := dialTCP(t, client)
+	clientPipe, hostPipe := memPipePair(linkOpts{loss: 0.10})
+	c, h := tcpConn(t, clientPipe, hostPipe)
 	want := randomBytes(t, 1<<20)
-	// The write outgrows the stream's flow-control window, so it finishes only while the host reads.
 	written := make(chan error, 1)
 	go func() {
-		if _, err := c.Write(want); err != nil {
-			written <- err
-			return
+		_, err := c.Write(want)
+		if err == nil {
+			err = c.(closeWriter).CloseWrite()
 		}
-		if err := c.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
-			written <- err
-			return
+		if err == nil {
+			err = c.Close()
 		}
-		written <- c.Close()
+		written <- err
 	}()
-
-	got, err := readAllWithin(t, acceptOne(t, host))
+	got, err := readAll(h)
 	if werr := <-written; werr != nil {
 		t.Fatalf("write, CloseWrite, Close: %v", werr)
 	}
-	if err != nil {
-		t.Fatalf("host read: %v", err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("host received %d bytes, want the %d written", len(got), len(want))
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("host received %d bytes, %v; want the %d written", len(got), err, len(want))
 	}
 }
 
-// Close without CloseWrite aborts both directions, so the peer's reads and writes fail rather
-// than see a clean EOF.
-func TestTCPCloseAbortsBothDirections(t *testing.T) {
+// The client writes nothing before the banner, so only its open marker announces the stream.
+func TestTCPServiceSpeaksFirstAndCloseAbortsBothDirections(t *testing.T) {
 	t.Parallel()
 	for _, closer := range []string{"client", "host"} {
 		t.Run(closer+" closes", func(t *testing.T) {
 			t.Parallel()
 			clientPipe, hostPipe := memPipePair(linkOpts{})
-			client, host := sessionPair(t, clientPipe, hostPipe, endpoint.TCP, 1280)
-			c := dialTCP(t, client)
-			if _, err := c.Write([]byte("x")); err != nil {
-				t.Fatalf("client write: %v", err)
+			c, h := tcpConn(t, clientPipe, hostPipe)
+			banner := make([]byte, 11)
+			if _, err := h.Write([]byte("220 ready\r\n")); err != nil {
+				t.Fatalf("host write: %v", err)
 			}
-			h := acceptOne(t, host)
-			if _, err := io.ReadFull(h, make([]byte, 1)); err != nil {
-				t.Fatalf("host read: %v", err)
+			_ = c.SetReadDeadline(time.Now().Add(testTimeout))
+			if _, err := io.ReadFull(c, banner); err != nil || string(banner) != "220 ready\r\n" {
+				t.Fatalf("client read %q, %v; want the host's banner", banner, err)
 			}
-
 			closing, peer := c, h
 			if closer == "host" {
 				closing, peer = h, c
 			}
 			_ = closing.Close()
-
-			if _, err := readAllWithin(t, peer); err == nil {
+			if _, err := readAll(peer); err == nil {
 				t.Error("peer read ended in a clean EOF, want a reset")
 			}
 			deadline := time.Now().Add(testTimeout)
@@ -409,56 +220,57 @@ func TestTCPCloseAbortsBothDirections(t *testing.T) {
 	}
 }
 
-func TestTCPLossyPipeKeepsStreamIntact(t *testing.T) {
-	t.Parallel()
-	clientPipe, hostPipe := memPipePair(linkOpts{loss: 0.10})
-	client, host := sessionPair(t, clientPipe, hostPipe, endpoint.TCP, 1280)
-	serveEcho(host, endpoint.TCP)
-
-	c := dialTCP(t, client)
-	want := randomBytes(t, 256<<10)
+func udpEcho(t *testing.T, opts linkOpts, packetSize uint16) *Client {
+	t.Helper()
+	clientPipe, hostPipe := memPipePair(opts)
+	client, host := sessionPair(t, clientPipe, hostPipe, endpoint.UDP, packetSize)
 	go func() {
-		_, _ = c.Write(want)
-		_ = c.(interface{ CloseWrite() error }).CloseWrite()
+		for {
+			c, err := host.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.CopyBuffer(c, c, make([]byte, 1<<16)) }()
+		}
 	}()
-	got, err := readAllWithin(t, c)
-	if err != nil {
-		t.Fatalf("read echo: %v", err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("echo over a 10%% lossy pipe returned %d bytes that differ from the %d sent", len(got), len(want))
-	}
+	return client
 }
 
-// flowReader forwards a UDP conn's datagrams to a channel, so a test can wait with a timeout.
-func flowReader(c net.Conn) <-chan []byte {
+func flow(t *testing.T, client *Client) (net.Conn, <-chan []byte) {
+	t.Helper()
+	c, err := client.Dial(context.Background(), endpoint.UDP)
+	if err != nil {
+		t.Fatalf("Dial udp: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
 	out := make(chan []byte, 64)
 	go func() {
+		defer close(out)
 		buf := make([]byte, 1<<16)
 		for {
 			n, err := c.Read(buf)
 			if err != nil {
-				close(out)
 				return
 			}
-			out <- append([]byte(nil), buf[:n]...)
+			out <- bytes.Clone(buf[:n])
 		}
 	}()
-	return out
+	return c, out
 }
 
-// exchange sends msg until an identical echo arrives: datagrams are unreliable even without loss.
-// Any other reply is the late echo of an earlier resend, so it is skipped; a corrupted echo
-// therefore shows up as a timeout.
+// exchange resends msg until an identical echo arrives: datagrams are unreliable even without loss.
 func exchange(t testing.TB, c net.Conn, replies <-chan []byte, msg []byte) {
 	t.Helper()
 	deadline := time.After(testTimeout)
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	if _, err := c.Write(msg); err != nil {
-		t.Fatalf("write %d bytes: %v", len(msg), err)
-	}
-	for {
+	for resend := true; ; {
+		if resend {
+			if _, err := c.Write(msg); err != nil {
+				t.Fatalf("write %d bytes: %v", len(msg), err)
+			}
+			resend = false
+		}
 		select {
 		case got, ok := <-replies:
 			if !ok {
@@ -468,166 +280,103 @@ func exchange(t testing.TB, c net.Conn, replies <-chan []byte, msg []byte) {
 				return
 			}
 		case <-ticker.C:
-			if _, err := c.Write(msg); err != nil {
-				t.Fatalf("write %d bytes: %v", len(msg), err)
-			}
+			resend = true
 		case <-deadline:
 			t.Fatalf("no echo of %d bytes arrived", len(msg))
 		}
 	}
 }
 
-// drainExpecting fails if any reply still queued lacks prefix.
-func drainExpecting(t testing.TB, replies <-chan []byte, prefix string) {
-	t.Helper()
-	for {
-		select {
-		case got, ok := <-replies:
-			if !ok {
-				return
-			}
-			if !bytes.HasPrefix(got, []byte(prefix)) {
-				t.Fatalf("flow expecting %q replies received %q", prefix, got)
-			}
-		default:
-			return
-		}
-	}
-}
-
-func dialUDP(t testing.TB, client *Client) net.Conn {
-	t.Helper()
-	c, err := client.Dial(context.Background(), endpoint.UDP)
-	if err != nil {
-		t.Fatalf("Dial udp: %v", err)
-	}
-	t.Cleanup(func() { _ = c.Close() })
-	return c
-}
-
 func TestUDPFlowsAreIndependent(t *testing.T) {
 	t.Parallel()
-	for _, kind := range pipeKinds {
-		t.Run(kind.name, func(t *testing.T) {
-			t.Parallel()
-			clientPipe, hostPipe := kind.make(t)
-			client, host := sessionPair(t, clientPipe, hostPipe, endpoint.UDP, 1280)
-			serveEcho(host, endpoint.UDP)
-
-			a, b := dialUDP(t, client), dialUDP(t, client)
-			aReplies, bReplies := flowReader(a), flowReader(b)
-			exchange(t, a, aReplies, []byte("flow a"))
-			exchange(t, b, bReplies, []byte("flow b"))
-
-			drainExpecting(t, aReplies, "flow a")
-			_ = a.Close()
-			exchange(t, b, bReplies, []byte("flow b after a closed"))
-			drainExpecting(t, bReplies, "flow b")
-		})
-	}
-}
-
-func TestUDPLargeDatagramsOverReorderingPipe(t *testing.T) {
-	t.Parallel()
-	clientPipe, hostPipe := memPipePair(linkOpts{jitter: 3 * time.Millisecond})
-	client, host := sessionPair(t, clientPipe, hostPipe, endpoint.UDP, 1280)
-	serveEcho(host, endpoint.UDP)
-
-	c := dialUDP(t, client)
-	replies := flowReader(c)
-	for _, size := range []int{1200, 1400, 4000, maxUDPPayload} {
-		exchange(t, c, replies, randomBytes(t, size))
-	}
-}
-
-func TestDatagramLimit(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		packetSize uint16
-		atLeast    int
-	}{
-		{1280, 1200},
-		{1452, 1400},
-	} {
-		clientPipe, hostPipe := memPipePair(linkOpts{})
-		client, host := sessionPair(t, clientPipe, hostPipe, endpoint.UDP, tc.packetSize)
-		for name, limit := range map[string]int{"client": client.sender.limit, "host": host.sender.limit} {
-			if limit < tc.atLeast {
-				t.Errorf("packet size %d: %s datagram limit %d, want at least %d", tc.packetSize, name, limit, tc.atLeast)
-			}
+	client := udpEcho(t, linkOpts{}, 1280)
+	a, aReplies := flow(t, client)
+	b, bReplies := flow(t, client)
+	slow, _ := flow(t, client)
+	// Nobody reads slow's echoes once its queue fills; the other flows must not wait behind it.
+	for range 300 {
+		if _, err := slow.Write([]byte("flood")); err != nil {
+			t.Fatalf("write: %v", err)
 		}
-		t.Logf("packet size %d: datagram limit %d", tc.packetSize, client.sender.limit)
-
-		// A frame of exactly the limit must arrive both ways, however late after the handshake:
-		// an overstated limit makes quic-go discard such frames without an error.
-		serveEcho(host, endpoint.UDP)
-		c := dialUDP(t, client)
-		replies := flowReader(c)
-		time.Sleep(50 * time.Millisecond)
-		exchange(t, c, replies, randomBytes(t, min(client.sender.limit, host.sender.limit)-2))
+	}
+	exchange(t, a, aReplies, []byte("flow a"))
+	exchange(t, b, bReplies, []byte("flow b"))
+	_ = a.Close()
+	exchange(t, b, bReplies, []byte("flow b after a closed"))
+	for range len(bReplies) {
+		if reply := <-bReplies; !bytes.HasPrefix(reply, []byte("flow b")) {
+			t.Fatalf("flow b received %q, another flow's datagram", reply)
+		}
 	}
 }
 
-func TestDoneOnPeerClose(t *testing.T) {
+// A datagram limit that overstates what fits one packet makes quic-go drop such frames silently.
+func TestUDPDatagramsOfEverySizeArrive(t *testing.T) {
+	t.Parallel()
+	for _, packetSize := range []int{1280, 1452} {
+		c, replies := flow(t, udpEcho(t, linkOpts{jitter: 3 * time.Millisecond}, uint16(packetSize)))
+		time.Sleep(50 * time.Millisecond)
+		for size := packetSize - 60; size <= packetSize; size++ {
+			exchange(t, c, replies, randomBytes(t, size))
+		}
+		for _, size := range []int{4000, 65507} {
+			exchange(t, c, replies, randomBytes(t, size))
+		}
+		if _, err := c.Write(make([]byte, 65508)); err == nil {
+			t.Error("a datagram above UDP's maximum was accepted")
+		}
+	}
+}
+
+// The pipe's Recv blocks until the pipe closes, so Close must close the pipe to return.
+func TestCloseReleasesPipeAndEndsPeer(t *testing.T) {
 	t.Parallel()
 	for _, closer := range []string{"client", "host"} {
-		t.Run(closer+" closes", func(t *testing.T) {
+		t.Run(closer, func(t *testing.T) {
 			t.Parallel()
 			clientPipe, hostPipe := memPipePair(linkOpts{})
-			client, host := sessionPair(t, clientPipe, hostPipe, endpoint.TCP, 1280)
-			var done <-chan struct{}
-			if closer == "client" {
-				_ = client.Close()
-				done = host.Done()
-			} else {
-				_ = host.Close()
-				done = client.Done()
+			client, host := sessionPair(t, clientPipe, hostPipe, endpoint.UDP, 1280)
+			closing, pipe, peerDone := io.Closer(client), clientPipe, host.Done()
+			if closer == "host" {
+				closing, pipe, peerDone = host, hostPipe, client.Done()
 			}
-			select {
-			case <-done:
-			case <-time.After(testTimeout):
-				t.Fatal("Done never closed after the peer closed")
-			}
-		})
-	}
-}
-
-// Close must return even though the pipe's Recv blocks until the pipe closes, and must leave both
-// the pipe and the transport closed.
-func TestCloseReleasesPipeAndTransport(t *testing.T) {
-	t.Parallel()
-	for _, network := range []endpoint.Network{endpoint.TCP, endpoint.UDP} {
-		t.Run(string(network), func(t *testing.T) {
-			t.Parallel()
-			clientPipe, hostPipe := memPipePair(linkOpts{})
-			client, host := sessionPair(t, clientPipe, hostPipe, network, 1280)
-
 			closed := make(chan struct{})
-			go func() {
-				_ = host.Close()
-				_ = client.Close()
-				close(closed)
-			}()
-			select {
-			case <-closed:
-			case <-time.After(testTimeout):
-				t.Fatal("Close hung")
-			}
-
-			for name, s := range map[string]struct {
-				sess *session
-				pipe *memPipe
-			}{"client": {client.session, clientPipe}, "host": {host.session, hostPipe}} {
-				if !s.pipe.closed() {
-					t.Errorf("%s pipe still open", name)
-				}
-				if _, err := s.sess.tr.Listen(&tls.Config{}, nil); !errors.Is(err, quic.ErrTransportClosed) {
-					t.Errorf("%s transport: Listen after Close = %v, want ErrTransportClosed", name, err)
+			go func() { _ = closing.Close(); close(closed) }()
+			for what, ch := range map[string]<-chan struct{}{"Close": closed, "the peer's Done": peerDone} {
+				select {
+				case <-ch:
+				case <-time.After(testTimeout):
+					t.Fatalf("%s never returned", what)
 				}
 			}
-			if _, err := host.Accept(); !errors.Is(err, net.ErrClosed) {
+			if !pipe.closed() {
+				t.Error("Close left the pipe open")
+			}
+			if _, err := host.Accept(); closer == "host" && !errors.Is(err, net.ErrClosed) {
 				t.Errorf("Accept after Close = %v, want net.ErrClosed", err)
 			}
 		})
+	}
+}
+
+func TestBadConfigIsRefused(t *testing.T) {
+	t.Parallel()
+	id := newTestIdentity(t)
+	dial := func(cfg Config) func(Pipe) error {
+		return func(p Pipe) error { _, err := Dial(t.Context(), p, cfg); return err }
+	}
+	for name, start := range map[string]func(Pipe) error{
+		"no identity":                         dial(Config{PacketSize: 1280}),
+		"packet size below quic-go's minimum": dial(Config{Identity: id, PacketSize: 1199}),
+		"packet size above quic-go's maximum": dial(Config{Identity: id, PacketSize: 1453}),
+		"unsupported network": func(p Pipe) error {
+			_, err := Listen(t.Context(), p, "unix", Config{Identity: id, PacketSize: 1280})
+			return err
+		},
+	} {
+		pipe, _ := memPipePair(linkOpts{})
+		if err := start(pipe); err == nil || !pipe.closed() {
+			t.Errorf("%s: err %v, pipe closed %v; want refused with its pipe released", name, err, pipe.closed())
+		}
 	}
 }

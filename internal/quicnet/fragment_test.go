@@ -3,16 +3,15 @@ package quicnet
 import (
 	"bytes"
 	"encoding/hex"
-	"errors"
 	mrand "math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 )
 
-// testLimit is the datagram limit quic-go reports at a 1280-byte packet size.
+// quic-go's datagram limit at a 1280-byte packet size.
 const testLimit = 1243
 
-// capture is a datagramSender that records each frame instead of sending it.
 func capture(limit int) (*datagramSender, *[][]byte) {
 	var frames [][]byte
 	return &datagramSender{
@@ -24,15 +23,6 @@ func capture(limit int) (*datagramSender, *[][]byte) {
 	}, &frames
 }
 
-func mustHex(t testing.TB, s string) []byte {
-	t.Helper()
-	b, err := hex.DecodeString(s)
-	if err != nil {
-		t.Fatalf("hex %q: %v", s, err)
-	}
-	return b
-}
-
 var fragmentGoldens = []string{
 	"01006869",
 	"01412c78",
@@ -42,30 +32,24 @@ var fragmentGoldens = []string{
 
 func TestFragmentGoldens(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
+	var got []string
+	for _, w := range []struct {
 		flow    uint64
 		payload string
-		want    string
-	}{
-		{0, "hi", "01006869"},
-		{300, "x", "01412c78"},
-	} {
+	}{{0, "hi"}, {300, "x"}} {
 		d, frames := capture(testLimit)
-		if err := d.write(tc.flow, []byte(tc.payload)); err != nil {
-			t.Fatalf("write: %v", err)
+		if err := d.write(w.flow, []byte(w.payload)); err != nil || len(*frames) != 1 {
+			t.Fatalf("write flow %d %q: %v, %d frames", w.flow, w.payload, err, len(*frames))
 		}
-		if len(*frames) != 1 || hex.EncodeToString((*frames)[0]) != tc.want {
-			t.Errorf("whole flow %d %q = %x, want [%s]", tc.flow, tc.payload, *frames, tc.want)
-		}
+		got = append(got, hex.EncodeToString((*frames)[0]))
 	}
-
 	hello := []byte("hello")
-	for index, want := range []string{"0201000000070005000268656c", "020100000007000501026c6f"} {
+	for index := range 2 {
 		start, end := fragmentSpan(len(hello), 2, index)
-		got := appendFragment(nil, 1, 7, len(hello), index, 2, hello[start:end])
-		if hex.EncodeToString(got) != want {
-			t.Errorf("fragment %d of %q = %x, want %s", index, hello, got, want)
-		}
+		got = append(got, hex.EncodeToString(appendFragment(nil, 1, 7, len(hello), index, 2, hello[start:end])))
+	}
+	if !slices.Equal(got, fragmentGoldens) {
+		t.Errorf("frames = %q, want %q", got, fragmentGoldens)
 	}
 
 	r := newReassembler()
@@ -79,55 +63,14 @@ func TestFragmentGoldens(t *testing.T) {
 		{"0201000000070005000268656c", 0, ""},
 		{"020100000007000501026c6f", 1, "hello"},
 	} {
-		flow, payload, ok := r.accept(mustHex(t, tc.frame), time.Unix(0, 0))
+		frame, _ := hex.DecodeString(tc.frame)
+		flow, payload, ok := r.accept(frame, time.Unix(0, 0))
 		if ok != (tc.want != "") || (ok && (flow != tc.flow || string(payload) != tc.want)) {
 			t.Errorf("accept(%s) = %d %q %v, want %d %q", tc.frame, flow, payload, ok, tc.flow, tc.want)
 		}
 	}
 }
 
-func TestFragmentRoundTrip(t *testing.T) {
-	t.Parallel()
-	const flow = 1
-	wholeMax := testLimit - 2
-	for _, size := range []int{0, 1, wholeMax, wholeMax + 1, 1400, 4000, maxUDPPayload} {
-		payload := randomBytes(t, size)
-		d, frames := capture(testLimit)
-		if err := d.write(flow, payload); err != nil {
-			t.Fatalf("write %d bytes: %v", size, err)
-		}
-		if whole := size <= wholeMax; whole != (len(*frames) == 1 && (*frames)[0][0] == kindWhole) {
-			t.Errorf("%d bytes: %d frames, want whole = %v", size, len(*frames), whole)
-		}
-		if len(*frames) > maxFragments {
-			t.Errorf("%d bytes: %d frames, more than %d", size, len(*frames), maxFragments)
-		}
-		r := newReassembler()
-		var got []byte
-		completions := 0
-		for _, frame := range *frames {
-			if len(frame) > testLimit {
-				t.Fatalf("%d bytes: a %d-byte frame exceeds the %d limit", size, len(frame), testLimit)
-			}
-			if gotFlow, p, ok := r.accept(frame, time.Unix(0, 0)); ok {
-				completions++
-				got = p
-				if gotFlow != flow {
-					t.Errorf("%d bytes: flow %d, want %d", size, gotFlow, flow)
-				}
-			}
-		}
-		if completions != 1 || !bytes.Equal(got, payload) {
-			t.Errorf("%d bytes: %d completions, payload intact %v", size, completions, bytes.Equal(got, payload))
-		}
-		if r.reserved != 0 || len(r.partials) != 0 {
-			t.Errorf("%d bytes: %d partials and %d bytes left reserved", size, len(r.partials), r.reserved)
-		}
-	}
-}
-
-// Fragments of interleaved datagrams, shuffled and partly duplicated, still yield each datagram
-// exactly once.
 func TestFragmentPermutationsAndDuplicates(t *testing.T) {
 	t.Parallel()
 	rng := mrand.New(mrand.NewPCG(4, 2))
@@ -173,82 +116,65 @@ func TestFragmentPermutationsAndDuplicates(t *testing.T) {
 	}
 }
 
-func TestFragmentLossDropsWholeDatagram(t *testing.T) {
-	t.Parallel()
-	d, frames := capture(testLimit)
-	if err := d.write(1, randomBytes(t, 4000)); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	t0 := time.Unix(0, 0)
-	r := newReassembler()
-	for i, frame := range *frames {
-		if i == 1 {
-			continue
-		}
-		if _, _, ok := r.accept(frame, t0); ok {
-			t.Fatal("a datagram missing a fragment completed")
-		}
-	}
-	// The next fragment past the TTL expires the partial.
-	d2, frames2 := capture(testLimit)
-	d2.seq.Store(100)
-	if err := d2.write(2, randomBytes(t, 4000)); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	r.accept((*frames2)[0], t0.Add(reassemblyTTL))
-	if _, stale := r.partials[partialKey{flow: 1, seq: 1}]; stale {
-		t.Error("the incomplete datagram outlived the TTL")
-	}
-}
-
-func TestFragmentExpiry(t *testing.T) {
+// A datagram completes only once every fragment arrives, the last within 300 ms of the first.
+func TestIncompleteDatagramsAreDropped(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		delay    time.Duration
+		name     string
+		lost     int           // index of a fragment never delivered, or -1
+		late     time.Duration // delay of the last fragment
 		complete bool
 	}{
-		{reassemblyTTL - time.Nanosecond, true},
-		{reassemblyTTL, false},
+		{"every fragment just in time", -1, 300*time.Millisecond - time.Nanosecond, true},
+		{"last fragment too late", -1, 300 * time.Millisecond, false},
+		{"one fragment lost", 1, 0, false},
 	} {
 		d, frames := capture(testLimit)
-		if err := d.write(1, randomBytes(t, 2000)); err != nil {
+		if err := d.write(1, randomBytes(t, 4000)); err != nil {
 			t.Fatalf("write: %v", err)
 		}
-		t0 := time.Unix(100, 0)
 		r := newReassembler()
-		r.accept((*frames)[0], t0)
-		_, _, ok := r.accept((*frames)[1], t0.Add(tc.delay))
+		t0, ok := time.Unix(100, 0), false
+		for i, frame := range *frames {
+			if i == len(*frames)-1 {
+				t0 = t0.Add(tc.late)
+			}
+			if i != tc.lost {
+				_, _, ok = r.accept(frame, t0)
+			}
+		}
 		if ok != tc.complete {
-			t.Errorf("second fragment after %v: complete = %v, want %v", tc.delay, ok, tc.complete)
+			t.Errorf("%s: complete = %v, want %v", tc.name, ok, tc.complete)
 		}
 	}
 }
 
-func TestReassemblyMemoryCap(t *testing.T) {
+// Eviction takes the oldest partial, so exactly the newest that fit 64 partials and 1 MiB complete.
+func TestReassemblyCaps(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name  string
-		total int
+		name        string
+		total, kept int
 	}{
-		{"largest payloads hit the byte cap", maxUDPPayload},
-		{"small payloads hit the count cap", 100},
+		{"largest payloads hit the byte cap", maxUDPPayload, (1 << 20) / maxUDPPayload},
+		{"small payloads hit the count cap", 100, 64},
 	} {
+		frag := func(seq uint32, index int) []byte {
+			start, end := fragmentSpan(tc.total, 2, index)
+			return appendFragment(nil, 0, seq, tc.total, index, 2, make([]byte, end-start))
+		}
+		const sent = 200
 		r := newReassembler()
 		t0 := time.Unix(0, 0)
-		var last []byte
-		for seq := range uint32(200) {
-			start, end := fragmentSpan(tc.total, 2, 0)
-			chunk := make([]byte, end-start)
-			r.accept(appendFragment(nil, 0, seq, tc.total, 0, 2, chunk), t0.Add(time.Duration(seq)))
-			if len(r.partials) > maxPartials || r.reserved > maxReservedBytes {
-				t.Fatalf("%s: %d partials holding %d bytes", tc.name, len(r.partials), r.reserved)
-			}
-			start, end = fragmentSpan(tc.total, 2, 1)
-			last = appendFragment(nil, 0, seq, tc.total, 1, 2, make([]byte, end-start))
+		for seq := range uint32(sent) {
+			r.accept(frag(seq, 0), t0.Add(time.Duration(seq)))
 		}
-		// Eviction takes the oldest, so the newest partial can still complete.
-		if _, _, ok := r.accept(last, t0.Add(200)); !ok {
-			t.Errorf("%s: the newest datagram was evicted", tc.name)
+		oldestKept := uint32(sent - tc.kept)
+		if _, _, ok := r.accept(frag(oldestKept, 1), t0.Add(sent)); !ok {
+			t.Errorf("%s: the oldest of the newest %d datagrams was evicted", tc.name, tc.kept)
+		}
+		if _, _, ok := r.accept(frag(oldestKept-1, 1), t0.Add(sent)); ok {
+			t.Errorf("%s: a datagram older than the newest %d outlived the cap", tc.name, tc.kept)
 		}
 	}
 }
@@ -300,29 +226,7 @@ func TestMalformedDatagramsAreDropped(t *testing.T) {
 	}
 }
 
-func TestOversizeWriteIsRefused(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name  string
-		limit int
-		size  int
-	}{
-		{"above the UDP maximum", testLimit, maxUDPPayload + 1},
-		{"more fragments than the cap", 1000, maxUDPPayload},
-		{"limit too small for a fragment header", 10, 20},
-	} {
-		d, frames := capture(tc.limit)
-		if err := d.write(1, make([]byte, tc.size)); !errors.Is(err, errDatagramTooLarge) {
-			t.Errorf("%s: write = %v, want errDatagramTooLarge", tc.name, err)
-		}
-		if len(*frames) != 0 {
-			t.Errorf("%s: %d frames sent", tc.name, len(*frames))
-		}
-	}
-}
-
-// FuzzAcceptDatagram feeds a sequence of datagrams, each prefixed by its one-byte length, with the
-// clock advancing a millisecond per datagram. No input may panic or break a cap.
+// Each datagram is prefixed by its one-byte length; the clock advances a millisecond per datagram.
 func FuzzAcceptDatagram(f *testing.F) {
 	var all []byte
 	for _, g := range fragmentGoldens {

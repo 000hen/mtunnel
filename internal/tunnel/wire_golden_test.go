@@ -129,7 +129,7 @@ func TestFloorPacketIsPinned(t *testing.T) {
 	if got, want := hex.EncodeToString(frame), "000568656c6c6f"; got != want {
 		t.Fatalf("frame = %s, want %s", got, want)
 	}
-	packet, err := readFloorPacket(bytes.NewReader(frame))
+	packet, err := readFloorPacket(bytes.NewReader(frame), make([]byte, maxFloorPacket))
 	if err != nil || string(packet) != "hello" {
 		t.Fatalf("readFloorPacket = %q, %v", packet, err)
 	}

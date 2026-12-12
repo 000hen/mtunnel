@@ -3,6 +3,7 @@ package quicnet
 import (
 	"encoding/binary"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,6 +31,9 @@ const (
 	reassemblyTTL    = 300 * time.Millisecond
 )
 
+// Every frame fits one packet, so one packet-sized buffer serves a whole write.
+var framePool = sync.Pool{New: func() any { b := make([]byte, 0, maxPacketSize); return &b }}
+
 var errDatagramTooLarge = errors.New("quicnet: datagram too large to send")
 
 // datagramSender frames UDP payloads into DATAGRAM frames of at most limit bytes: whole when one
@@ -44,9 +48,11 @@ func (d *datagramSender) write(flow uint64, payload []byte) error {
 	if len(payload) > maxUDPPayload {
 		return errDatagramTooLarge
 	}
+	buf := framePool.Get().(*[]byte)
+	defer framePool.Put(buf)
 	header := 1 + quicvarint.Len(flow)
 	if header+len(payload) <= d.limit {
-		return d.send(appendWhole(make([]byte, 0, header+len(payload)), flow, payload))
+		return d.send(appendWhole((*buf)[:0], flow, payload))
 	}
 	room := d.limit - header - fragmentFields
 	if room <= 0 {
@@ -57,10 +63,9 @@ func (d *datagramSender) write(flow uint64, payload []byte) error {
 		return errDatagramTooLarge
 	}
 	seq := d.seq.Add(1)
-	frame := make([]byte, 0, d.limit)
 	for index := range count {
 		start, end := fragmentSpan(len(payload), count, index)
-		if err := d.send(appendFragment(frame[:0], flow, seq, len(payload), index, count, payload[start:end])); err != nil {
+		if err := d.send(appendFragment((*buf)[:0], flow, seq, len(payload), index, count, payload[start:end])); err != nil {
 			return err
 		}
 	}
