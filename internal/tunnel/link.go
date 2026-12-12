@@ -16,7 +16,7 @@ func newLink(s stream) *link { return &link{newSlot(s, sendBye)} }
 // run reads the link until the peer says Bye (true) or the link is closed locally (false).
 func (l *link) run() bool {
 	for {
-		s, ok := l.wait()
+		s, ok := l.wait(nil)
 		if !ok {
 			return false
 		}

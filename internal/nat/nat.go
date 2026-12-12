@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
 	"time"
 
@@ -53,7 +54,8 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
-// Agent is one punch attempt and not reusable; Close also releases Connect's substrate.
+// Agent is one punch attempt and not reusable. Closing it or the conn Connect returns releases
+// both: pion ties the conn's lifetime to the agent's.
 type Agent struct {
 	agent *ice.Agent
 	cfg   Config
@@ -62,8 +64,6 @@ type Agent struct {
 	localTypes  []string
 	remote      Credentials
 	remoteTypes []string
-
-	sub *Substrate
 }
 
 func New(ctx context.Context, cfg Config) (*Agent, error) {
@@ -152,8 +152,9 @@ func (a *Agent) AddRemote(remote Credentials) error {
 	return nil
 }
 
-// Exactly one side, the client, is controlling.
-func (a *Agent) Connect(ctx context.Context, controlling bool) (*Substrate, error) {
+// Connect returns the punched conn, one datagram per Read or Write. Its deadline setters are
+// stubs, so only closing it releases a blocked Read. Exactly one side, the client, is controlling.
+func (a *Agent) Connect(ctx context.Context, controlling bool) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.cfg.Timeout)
 	defer cancel()
 
@@ -167,16 +168,21 @@ func (a *Agent) Connect(ctx context.Context, controlling bool) (*Substrate, erro
 	if err != nil {
 		return nil, fmt.Errorf("ICE connect as %s: %w", role, err)
 	}
-	a.sub = NewSubstrate(conn)
-	return a.sub, nil
+	return stunSafeConn{conn}, nil
 }
 
-func (a *Agent) Close() error {
-	if a.sub != nil {
-		return a.sub.Close()
+// stunSafeConn drops a packet that pion would take for STUN: pion refuses to write one, and a
+// write error ends a QUIC connection, while a dropped packet is only retransmitted.
+type stunSafeConn struct{ net.Conn }
+
+func (c stunSafeConn) Write(p []byte) (int, error) {
+	if stun.IsMessage(p) {
+		return len(p), nil
 	}
-	return a.agent.Close()
+	return c.Conn.Write(p)
 }
+
+func (a *Agent) Close() error { return a.agent.Close() }
 
 func (a *Agent) logPunch(role string, elapsed time.Duration, cause error) {
 	attrs := []any{"outcome", "connected", "role", role, "duration_ms", elapsed.Milliseconds()}

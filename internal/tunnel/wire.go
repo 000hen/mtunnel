@@ -1,27 +1,22 @@
 package tunnel
 
 import (
-	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"slices"
-
-	"mtunnel-libp2p/internal/carrier"
+	"time"
 )
 
 // The negotiate stream speaks a hand-written binary codec, not gob: a 4-byte big-endian length, then
 // a payload starting with wireVersion. wire_golden_test.go pins its bytes.
 const (
-	maxFrameSize     = 256 << 10
-	wireVersion      = 1
-	maxTierLen       = 32
-	maxCredentialLen = 64
-	maxICEFieldLen   = 256
-	maxCandidateLen  = 4096
-	maxCandidates    = 64
+	maxFrameSize    = 256 << 10
+	wireVersion     = 1
+	maxICEFieldLen  = 256
+	maxCandidateLen = 4096
+	maxCandidates   = 64
 )
 
 var (
@@ -29,16 +24,30 @@ var (
 	errInvalidMessage = errors.New("invalid negotiate message")
 )
 
-var cascadeOrder = append(carrier.IDs(), carrier.Libp2p)
+// Path is the data path a session settled on, as events and logs name it.
+type Path string
 
-// Hello's Credentials are trusted because this stream is Noise-authenticated to the peer the
-// token names; each rides beside its tier on the wire, so only advertised tiers carry one.
+const (
+	PathPunch  Path = "punch"
+	PathLibp2p Path = "libp2p"
+)
+
+// pathSet is the paths one side offers, one bit each; both sides settle on the intersection.
+// Unknown bits are never shared, so they are ignored.
+type pathSet uint8
+
+const (
+	punchPath  pathSet = 0x01
+	libp2pPath pathSet = 0x02
+)
+
+// Hello's Fingerprint pins the sender's QUIC certificate for this run. It is trusted only because
+// this stream is authenticated by libp2p to the peer the token names.
 type Hello struct {
-	SupportedTiers []carrier.ID
-	Credentials    map[carrier.ID][]byte
-	// RequiredTier forbids falling back to the floor when set.
-	RequiredTier  carrier.ID
-	PunchAttempts uint8
+	Paths            pathSet
+	Fingerprint      [32]byte
+	PunchAttempts    uint8
+	HandshakeTimeout time.Duration // whole milliseconds on the wire, at most MaxHandshakeTimeout
 }
 
 type PunchInfo struct {
@@ -46,45 +55,9 @@ type PunchInfo struct {
 	ICECandidates    []string
 }
 
-type PunchOutcome struct {
+// Outcome is one side's verdict, on an ICE punch attempt or on the punched path's QUIC handshake.
+type Outcome struct {
 	OK bool
-}
-
-// Commit hands the rung its lifetime; Tier libp2p means the client fell to the floor.
-type Attempt struct {
-	Tier   carrier.ID
-	Commit bool
-}
-
-// Both sides use the smaller request, zero meaning one, so they retry in lockstep.
-func EffectivePunchAttempts(local, peer uint8) uint8 {
-	return min(max(local, 1), max(peer, 1))
-}
-
-// RequiredCascade is the ladder both sides walk. It ends with the floor unless a tier is required.
-func RequiredCascade(local, peer Hello) ([]carrier.ID, error) {
-	if local.RequiredTier != "" && peer.RequiredTier != "" && local.RequiredTier != peer.RequiredTier {
-		return nil, fmt.Errorf("required tiers disagree: %q and %q", local.RequiredTier, peer.RequiredTier)
-	}
-	required := cmp.Or(local.RequiredTier, peer.RequiredTier)
-	if required == "" {
-		return SharedCascade(local.SupportedTiers, peer.SupportedTiers), nil
-	}
-	if required == carrier.Libp2p || !slices.Contains(cascadeOrder, required) ||
-		!slices.Contains(local.SupportedTiers, required) || !slices.Contains(peer.SupportedTiers, required) {
-		return nil, fmt.Errorf("required tier %q is not mutually supported", required)
-	}
-	return []carrier.ID{required}, nil
-}
-
-func SharedCascade(local, peer []carrier.ID) []carrier.ID {
-	var shared []carrier.ID
-	for _, t := range cascadeOrder[:len(cascadeOrder)-1] {
-		if slices.Contains(local, t) && slices.Contains(peer, t) {
-			shared = append(shared, t)
-		}
-	}
-	return append(shared, carrier.Libp2p)
 }
 
 // swap sends before it receives, so the stream must buffer one frame (net.Pipe deadlocks). After a
@@ -96,14 +69,6 @@ func swap(ctx context.Context, rw io.ReadWriter, local message, peer decoder) er
 		}
 		return readFrame(rw, peer)
 	})
-}
-
-func send(ctx context.Context, w io.Writer, m message) error {
-	return async(ctx, func() error { return writeFrame(w, m) })
-}
-
-func receive(ctx context.Context, r io.Reader, m decoder) error {
-	return async(ctx, func() error { return readFrame(r, m) })
 }
 
 // async lets ctx abandon op; the caller's stream reset is what unblocks op.
@@ -151,11 +116,10 @@ type message interface{ encode(*codec) }
 
 type decoder interface{ code(*codec) }
 
-func (h Hello) encode(c *codec)        { h.code(c) }
-func (p PunchInfo) encode(c *codec)    { p.code(c) }
-func (o PunchOutcome) encode(c *codec) { o.code(c) }
-func (a Attempt) encode(c *codec)      { a.code(c) }
-func (k control) encode(c *codec)      { k.code(c) }
+func (h Hello) encode(c *codec)     { h.code(c) }
+func (p PunchInfo) encode(c *codec) { p.code(c) }
+func (o Outcome) encode(c *codec)   { o.code(c) }
+func (k control) encode(c *codec)   { k.code(c) }
 
 func encodePayload(m message) ([]byte, error) {
 	c := codec{b: []byte{wireVersion}}
@@ -177,24 +141,10 @@ func decodePayload(p []byte, m decoder) error {
 }
 
 func (h *Hello) code(c *codec) {
-	n := c.count(len(h.SupportedTiers), len(cascadeOrder), "supported tiers")
-	if c.reading {
-		h.SupportedTiers = make([]carrier.ID, n)
-	}
-	for i := range h.SupportedTiers[:n] {
-		t := &h.SupportedTiers[i]
-		c.tier(t)
-		credential := string(h.Credentials[*t])
-		c.string(&credential, maxCredentialLen)
-		if c.reading && credential != "" {
-			if h.Credentials == nil {
-				h.Credentials = map[carrier.ID][]byte{}
-			}
-			h.Credentials[*t] = []byte(credential)
-		}
-	}
-	c.tier(&h.RequiredTier)
+	c.byte((*byte)(&h.Paths))
+	c.fixed(h.Fingerprint[:])
 	c.byte(&h.PunchAttempts)
+	c.millis(&h.HandshakeTimeout, MaxHandshakeTimeout)
 }
 
 func (p *PunchInfo) code(c *codec) {
@@ -209,20 +159,15 @@ func (p *PunchInfo) code(c *codec) {
 	}
 }
 
-func (o *PunchOutcome) code(c *codec) { c.bool(&o.OK) }
+func (o *Outcome) code(c *codec) { c.bool(&o.OK) }
 
-func (a *Attempt) code(c *codec) {
-	c.tier(&a.Tier)
-	c.bool(&a.Commit)
-}
-
-// control frames are sent only after negotiation has finished: Bye's frame is byte-identical to
-// PunchOutcome{OK: true}, so a peer still negotiating would read it as a landed punch.
+// control frames follow negotiation on the same stream. Bye's kind is not a valid boolean, so a
+// peer still negotiating fails to decode it as an Outcome rather than taking it for a verdict.
 type control struct {
 	kind byte
 }
 
-const controlBye = 1
+const controlBye = 2
 
 // Decoding skips whatever follows the kind, so a future kind may carry a body.
 func (k *control) code(c *codec) {
@@ -266,6 +211,14 @@ func (c *codec) byte(v *byte) {
 	}
 }
 
+func (c *codec) fixed(b []byte) {
+	if !c.reading {
+		c.b = append(c.b, b...)
+		return
+	}
+	copy(b, c.take(len(b)))
+}
+
 func (c *codec) bool(v *bool) {
 	var b byte
 	if *v {
@@ -291,6 +244,27 @@ func (c *codec) count(n, limit int, what string) int {
 	return int(b)
 }
 
+// millis codes a duration as u32 milliseconds, refused above limit.
+func (c *codec) millis(d *time.Duration, limit time.Duration) {
+	if !c.reading {
+		if *d < 0 || *d > limit {
+			c.fail("duration %v outside 0 to %v", *d, limit)
+			return
+		}
+		c.b = binary.BigEndian.AppendUint32(c.b, uint32(*d/time.Millisecond))
+		return
+	}
+	b := c.take(4)
+	if b == nil {
+		return
+	}
+	if v := time.Duration(binary.BigEndian.Uint32(b)) * time.Millisecond; v > limit {
+		c.fail("duration %v exceeds %v", v, limit)
+	} else {
+		*d = v
+	}
+}
+
 func (c *codec) string(v *string, limit int) {
 	if !c.reading {
 		if len(*v) > limit {
@@ -307,12 +281,5 @@ func (c *codec) string(v *string, limit int) {
 		c.fail("string length %d exceeds %d", n, limit)
 	} else {
 		*v = string(c.take(n))
-	}
-}
-
-func (c *codec) tier(v *carrier.ID) {
-	s := string(*v)
-	if c.string(&s, maxTierLen); c.reading {
-		*v = carrier.ID(s)
 	}
 }

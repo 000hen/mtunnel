@@ -2,95 +2,45 @@ package p2p
 
 import "testing"
 
-func TestParseConnectionMode(t *testing.T) {
+func TestParseModes(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		name    string
+	type parser func(string) (string, error)
+	connection := func(v string) (string, error) { got, err := ParseConnectionMode(v); return string(got), err }
+	transport := func(v string) (string, error) { got, err := ParseTransportMode(v); return string(got), err }
+	dht := func(v string) (string, error) { got, err := ParseDHTMode(v); return string(got), err }
+	tunnel := func(v string) (string, error) { got, err := ParseTunnelMode(v); return string(got), err }
+	for _, tc := range []struct {
+		parse   parser
 		value   string
-		want    ConnectionMode
-		wantErr bool
+		want    string // empty: refused
+		wantErr string // checked when set
 	}{
-		{name: "direct only", value: "direct-only", want: ConnectionDirectOnly},
-		{name: "direct first case insensitive", value: "DIRECT-FIRST", want: ConnectionDirectFirst},
-		{name: "relay only", value: "relay-only", want: ConnectionRelayOnly},
-		{name: "invalid", value: "automatic", wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got, err := ParseConnectionMode(tt.value)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("ParseConnectionMode(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
-			}
-			if got != tt.want {
-				t.Errorf("ParseConnectionMode(%q) = %q, want %q", tt.value, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestParseTransportMode(t *testing.T) {
-	t.Parallel()
-	for _, value := range []string{"default", "quic", "tcp", "webrtc"} {
-		t.Run(value, func(t *testing.T) {
-			t.Parallel()
-			if _, err := ParseTransportMode(value); err != nil {
-				t.Fatalf("ParseTransportMode(%q): %v", value, err)
-			}
-		})
-	}
-	if _, err := ParseTransportMode("webtransport"); err == nil {
-		t.Fatal("ParseTransportMode(webtransport) unexpectedly succeeded")
-	}
-}
-
-func TestParseTunnelMode(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name    string
-		value   string
-		want    TunnelMode
-		wantErr bool
-	}{
-		{name: "auto", value: "auto", want: TunnelAuto},
-		{name: "libp2p case insensitive", value: "LIBP2P", want: TunnelLibp2p},
-		{name: "wireguard", value: "wireguard", want: TunnelWireGuard},
-		{name: "wireguard case insensitive", value: "WireGuard", want: TunnelWireGuard},
-		{name: "quic", value: "quic", want: TunnelQUIC},
-		{name: "quic case insensitive", value: "QUIC", want: TunnelQUIC},
-		{name: "invalid", value: "carrier-pigeon", wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got, err := ParseTunnelMode(tt.value)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("ParseTunnelMode(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
-			}
-			if got != tt.want {
-				t.Errorf("ParseTunnelMode(%q) = %q, want %q", tt.value, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestParseDHTMode(t *testing.T) {
-	t.Parallel()
-	for _, value := range []string{"close-after-connect", "no-refresh", "current"} {
-		t.Run(value, func(t *testing.T) {
-			t.Parallel()
-			if _, err := ParseDHTMode(value); err != nil {
-				t.Fatalf("ParseDHTMode(%q): %v", value, err)
-			}
-		})
-	}
-}
-
-func TestParseErrorNamesEveryValue(t *testing.T) {
-	t.Parallel()
-	_, err := ParseConnectionMode("automatic")
-	want := `unsupported connection mode "automatic" (want direct-only, direct-first, or relay-only)`
-	if err == nil || err.Error() != want {
-		t.Fatalf("ParseConnectionMode error = %v, want %s", err, want)
+		{parse: connection, value: "direct-only", want: "direct-only"},
+		{parse: connection, value: "DIRECT-FIRST", want: "direct-first"},
+		{parse: connection, value: "relay-only", want: "relay-only"},
+		{parse: connection, value: "automatic", wantErr: `unsupported connection mode "automatic" (want direct-only, direct-first, or relay-only)`},
+		{parse: transport, value: "default", want: "default"},
+		{parse: transport, value: "quic", want: "quic"},
+		{parse: transport, value: "tcp", want: "tcp"},
+		{parse: transport, value: "webrtc"},
+		{parse: transport, value: "webtransport"},
+		{parse: dht, value: "close-after-connect", want: "close-after-connect"},
+		{parse: dht, value: "no-refresh", want: "no-refresh"},
+		{parse: dht, value: "current", want: "current"},
+		{parse: tunnel, value: "auto", want: "auto"},
+		{parse: tunnel, value: "LIBP2P", want: "libp2p"},
+		{parse: tunnel, value: "Punch", want: "punch"},
+		{parse: tunnel, value: "wireguard"},
+		{parse: tunnel, value: "quic"},
+	} {
+		got, err := tc.parse(tc.value)
+		switch {
+		case tc.want != "" && (err != nil || got != tc.want):
+			t.Errorf("parse(%q) = %q, %v; want %q", tc.value, got, err, tc.want)
+		case tc.want == "" && err == nil:
+			t.Errorf("parse(%q) = %q, want an error", tc.value, got)
+		case tc.wantErr != "" && err.Error() != tc.wantErr:
+			t.Errorf("parse(%q) error = %q, want %q", tc.value, err, tc.wantErr)
+		}
 	}
 }

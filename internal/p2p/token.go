@@ -20,17 +20,19 @@ type TokenVersion uint16
 const (
 	// gob omits the absent field, so an unversioned original token decodes as Legacy.
 	TokenVersionLegacy TokenVersion = 0
-	// TokenVersionGeneration2 tokens come from builds speaking protocol generation 2.
+	// TokenVersionGeneration2 and TokenVersionGeneration3 tokens come from builds speaking those
+	// protocol generations.
 	TokenVersionGeneration2 TokenVersion = 1
-	TokenVersionCurrent     TokenVersion = 2
+	TokenVersionGeneration3 TokenVersion = 2
+	TokenVersionCurrent     TokenVersion = 3
 )
 
-const ProtocolGeneration = 3
+const ProtocolGeneration = 4
 
 const (
-	DataProtocolID      protocol.ID = "/mtunnel/data/3.0.0"
-	NegotiateProtocolID protocol.ID = "/mtunnel/negotiate/3.0.0"
-	ControlProtocolID   protocol.ID = "/mtunnel/control/3.0.0"
+	DataProtocolID      protocol.ID = "/mtunnel/data/4.0.0"
+	NegotiateProtocolID protocol.ID = "/mtunnel/negotiate/4.0.0"
+	ControlProtocolID   protocol.ID = "/mtunnel/control/4.0.0"
 )
 
 var ErrTokenVersionUnsupported = errors.New("unsupported token version")
@@ -40,12 +42,18 @@ func checkVersion(v TokenVersion) error {
 	case TokenVersionCurrent:
 		return nil
 	case TokenVersionGeneration2:
-		return fmt.Errorf("%w: token version %d was produced by a protocol generation 2 build; this build speaks generation %d and cannot reach it - upgrade the host", ErrTokenVersionUnsupported, v, ProtocolGeneration)
+		return olderGeneration(v, 2)
+	case TokenVersionGeneration3:
+		return olderGeneration(v, 3)
 	case TokenVersionLegacy:
 		return fmt.Errorf("%w: the token carries no version, so it was produced by an original build speaking /mtunnel/1.0.0; this build speaks generation %d and cannot reach it - upgrade the host", ErrTokenVersionUnsupported, ProtocolGeneration)
 	default:
 		return fmt.Errorf("%w: token version %d is newer than this build's %d - upgrade the client", ErrTokenVersionUnsupported, v, TokenVersionCurrent)
 	}
+}
+
+func olderGeneration(v TokenVersion, generation int) error {
+	return fmt.Errorf("%w: token version %d was produced by a protocol generation %d build; this build speaks generation %d and cannot reach it - upgrade the host", ErrTokenVersionUnsupported, v, generation, ProtocolGeneration)
 }
 
 // Token's gob bytes depend on the struct name and each field's name, order and kind: gob omits
