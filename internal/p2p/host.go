@@ -13,9 +13,9 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/host/autorelay"
+	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
 	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
 	libp2ptcp "github.com/libp2p/go-libp2p/p2p/transport/tcp"
-	libp2pwebrtc "github.com/libp2p/go-libp2p/p2p/transport/webrtc"
 	ma "github.com/multiformats/go-multiaddr"
 	manet "github.com/multiformats/go-multiaddr/net"
 )
@@ -78,7 +78,8 @@ func newHost(role string, cfg Config, opts []libp2p.Option) (host.Host, error) {
 	if err != nil {
 		return nil, err
 	}
-	h, err := libp2p.New(append(opts, transportOpts...)...)
+	base := append(transportOpts, libp2p.Security(libp2ptls.ID, libp2ptls.New))
+	h, err := libp2p.New(append(base, opts...)...)
 	if err != nil {
 		return nil, fmt.Errorf("create %s libp2p host: %w", role, err)
 	}
@@ -89,7 +90,15 @@ func newHost(role string, cfg Config, opts []libp2p.Option) (host.Host, error) {
 func transportOptions(mode TransportMode) ([]libp2p.Option, error) {
 	switch mode {
 	case TransportDefault:
-		return nil, nil
+		return []libp2p.Option{
+			libp2p.NoTransports,
+			libp2p.Transport(libp2ptcp.NewTCPTransport),
+			libp2p.Transport(libp2pquic.NewTransport),
+			libp2p.ListenAddrStrings(
+				"/ip4/0.0.0.0/tcp/0", "/ip6/::/tcp/0",
+				"/ip4/0.0.0.0/udp/0/quic-v1", "/ip6/::/udp/0/quic-v1",
+			),
+		}, nil
 	case TransportQUIC:
 		return []libp2p.Option{
 			libp2p.NoTransports,
@@ -101,17 +110,6 @@ func transportOptions(mode TransportMode) ([]libp2p.Option, error) {
 			libp2p.NoTransports,
 			libp2p.Transport(libp2ptcp.NewTCPTransport),
 			libp2p.ListenAddrStrings("/ip4/0.0.0.0/tcp/0", "/ip6/::/tcp/0"),
-		}, nil
-	case TransportWebRTC:
-		return []libp2p.Option{
-			libp2p.NoTransports,
-			// TCP stays for DHT discovery; Connect filters the target to WebRTC Direct.
-			libp2p.Transport(libp2ptcp.NewTCPTransport),
-			libp2p.Transport(libp2pwebrtc.New),
-			libp2p.ListenAddrStrings(
-				"/ip4/0.0.0.0/tcp/0", "/ip6/::/tcp/0",
-				"/ip4/0.0.0.0/udp/0/webrtc-direct", "/ip6/::/udp/0/webrtc-direct",
-			),
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported transport %q", mode)
@@ -133,17 +131,6 @@ func Connect(ctx context.Context, h host.Host, info peer.AddrInfo, cfg Config) e
 	info, err := selectAddresses(info, cfg.ConnectionMode, cfg.Transport)
 	if err != nil {
 		return err
-	}
-	if cfg.Transport == TransportWebRTC && cfg.ConnectionMode != ConnectionRelayOnly {
-		// Host.Connect is a no-op while any connection exists, so drop discovery's TCP one first.
-		for _, conn := range h.Network().ConnsToPeer(info.ID) {
-			if _, err := conn.RemoteMultiaddr().ValueForProtocol(ma.P_WEBRTC_DIRECT); err != nil {
-				log.Printf("Closing non-WebRTC discovery connection %s to target %s", conn.ID(), info.ID)
-				if err := conn.Close(); err != nil {
-					log.Printf("Failed to close discovery connection %s: %v", conn.ID(), err)
-				}
-			}
-		}
 	}
 	if err := h.Connect(ctx, info); err != nil {
 		return fmt.Errorf("connect to peer %s: %w", info.ID, err)
@@ -178,10 +165,6 @@ func selectAddresses(info peer.AddrInfo, connectionMode ConnectionMode, transpor
 			}
 		case TransportTCP:
 			if _, err := addr.ValueForProtocol(ma.P_TCP); err == nil && !isCircuit {
-				filtered.Addrs = append(filtered.Addrs, addr)
-			}
-		case TransportWebRTC:
-			if _, err := addr.ValueForProtocol(ma.P_WEBRTC_DIRECT); err == nil {
 				filtered.Addrs = append(filtered.Addrs, addr)
 			}
 		}

@@ -28,7 +28,7 @@ func main() {
 	token := flag.String("token", "", "Connection token for client mode")
 	diagnostic := flag.Bool("diagnostic", false, "Emit structured path, resource, and data-flow diagnostics")
 	connectionModeFlag := flag.String("connection-mode", "direct-first", "Policy for the libp2p floor's data stream: direct-only, direct-first, or relay-only")
-	transportFlag := flag.String("transport", "default", "libp2p transport: default, quic, tcp, or webrtc")
+	transportFlag := flag.String("transport", "default", "libp2p transport: default (TCP and QUIC), quic, or tcp")
 	dhtModeFlag := flag.String("dht-mode", "close-after-connect", "Client DHT lifecycle: close-after-connect, no-refresh, or current")
 	tunnelModeFlag := flag.String("tunnel-mode", "auto", "Tunnel data-plane tier: auto (cascade wireguard -> quic -> libp2p), wireguard or quic (forced, no fallback), or libp2p (floor only)")
 	directTimeout := flag.Duration("direct-timeout", 15*time.Second, "Time to wait for a direct floor data stream before explicit relay fallback")

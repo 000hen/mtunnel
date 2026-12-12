@@ -22,7 +22,6 @@ const (
 	TransportDefault TransportMode = "default"
 	TransportQUIC    TransportMode = "quic"
 	TransportTCP     TransportMode = "tcp"
-	TransportWebRTC  TransportMode = "webrtc"
 )
 
 type DHTMode string
@@ -48,7 +47,7 @@ func ParseConnectionMode(value string) (ConnectionMode, error) {
 }
 
 func ParseTransportMode(value string) (TransportMode, error) {
-	return parseEnum("transport", value, TransportDefault, TransportQUIC, TransportTCP, TransportWebRTC)
+	return parseEnum("transport", value, TransportDefault, TransportQUIC, TransportTCP)
 }
 
 func ParseDHTMode(value string) (DHTMode, error) {

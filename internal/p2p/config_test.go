@@ -31,7 +31,7 @@ func TestParseConnectionMode(t *testing.T) {
 
 func TestParseTransportMode(t *testing.T) {
 	t.Parallel()
-	for _, value := range []string{"default", "quic", "tcp", "webrtc"} {
+	for _, value := range []string{"default", "quic", "tcp"} {
 		t.Run(value, func(t *testing.T) {
 			t.Parallel()
 			if _, err := ParseTransportMode(value); err != nil {
@@ -39,8 +39,10 @@ func TestParseTransportMode(t *testing.T) {
 			}
 		})
 	}
-	if _, err := ParseTransportMode("webtransport"); err == nil {
-		t.Fatal("ParseTransportMode(webtransport) unexpectedly succeeded")
+	for _, value := range []string{"webrtc", "webtransport"} {
+		if _, err := ParseTransportMode(value); err == nil {
+			t.Fatalf("ParseTransportMode(%q) unexpectedly succeeded", value)
+		}
 	}
 }
 
