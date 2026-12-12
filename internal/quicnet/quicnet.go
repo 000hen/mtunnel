@@ -70,7 +70,6 @@ func quicConfig(cfg Config, host bool) *quic.Config {
 type session struct {
 	pipe      Pipe
 	tr        *quic.Transport
-	ln        *quic.Listener // host only
 	conn      *quic.Conn
 	sender    *datagramSender
 	closeOnce sync.Once
@@ -96,8 +95,11 @@ func establish(ctx context.Context, pipe Pipe, cfg Config, host bool) (*session,
 
 	var err error
 	if host {
-		if s.ln, err = s.tr.Listen(tlsConf, qcfg); err == nil {
-			s.conn, err = s.ln.Accept(ctx)
+		var ln *quic.Listener
+		if ln, err = s.tr.Listen(tlsConf, qcfg); err == nil {
+			s.conn, err = ln.Accept(ctx)
+			// A session is one connection, and an accepted one outlives its listener.
+			_ = ln.Close()
 		}
 	} else {
 		s.conn, err = s.tr.Dial(ctx, peerAddr, tlsConf, qcfg)
@@ -139,9 +141,6 @@ func (s *session) close() {
 	s.closeOnce.Do(func() {
 		if s.conn != nil {
 			_ = s.conn.CloseWithError(connCloseCode, "session closed")
-		}
-		if s.ln != nil {
-			_ = s.ln.Close()
 		}
 		_ = s.pipe.Close()
 		_ = s.tr.Close()

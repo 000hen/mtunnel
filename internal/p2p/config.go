@@ -32,14 +32,14 @@ const (
 	DHTCurrent           DHTMode = "current"
 )
 
-// TunnelMode auto walks the cascade; wireguard and quic force one tier and never fall back.
+// TunnelMode auto tries the punched path and falls back to the libp2p floor; punch and libp2p
+// force one path and never fall back.
 type TunnelMode string
 
 const (
-	TunnelAuto      TunnelMode = "auto"
-	TunnelWireGuard TunnelMode = "wireguard"
-	TunnelQUIC      TunnelMode = "quic"
-	TunnelLibp2p    TunnelMode = "libp2p"
+	TunnelAuto   TunnelMode = "auto"
+	TunnelPunch  TunnelMode = "punch"
+	TunnelLibp2p TunnelMode = "libp2p"
 )
 
 func ParseConnectionMode(value string) (ConnectionMode, error) {
@@ -55,7 +55,7 @@ func ParseDHTMode(value string) (DHTMode, error) {
 }
 
 func ParseTunnelMode(value string) (TunnelMode, error) {
-	return parseEnum("tunnel mode", value, TunnelAuto, TunnelWireGuard, TunnelQUIC, TunnelLibp2p)
+	return parseEnum("tunnel mode", value, TunnelAuto, TunnelPunch, TunnelLibp2p)
 }
 
 func parseEnum[T ~string](kind, value string, valid ...T) (T, error) {

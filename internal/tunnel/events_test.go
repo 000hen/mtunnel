@@ -8,8 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"mtunnel-libp2p/internal/carrier"
-
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/test"
 )
@@ -35,7 +33,7 @@ func TestOutputTierRoundTrip(t *testing.T) {
 		SessionId: id,
 		Addr:      "/ip4/127.0.0.1/tcp/1234",
 		Port:      5555,
-		Tier:      carrier.Libp2p,
+		Tier:      PathLibp2p,
 	}
 
 	var buf bytes.Buffer

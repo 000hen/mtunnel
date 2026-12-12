@@ -8,10 +8,8 @@ import (
 	"os"
 	"sync"
 
-	"mtunnel-libp2p/internal/carrier"
 	"mtunnel-libp2p/internal/endpoint"
 	"mtunnel-libp2p/internal/p2p"
-	"mtunnel-libp2p/internal/vnet"
 
 	dht "github.com/libp2p/go-libp2p-kad-dht"
 	"github.com/libp2p/go-libp2p/core/host"
@@ -20,7 +18,7 @@ import (
 )
 
 // RunClient takes ownership of h. Its teardown is the defer stack: Bye, stop watching the peer,
-// local listener, netstack, pipe and substrate, libp2p, then the goroutines.
+// local listener, the QUIC session with its pipe, libp2p, then the goroutines.
 func RunClient(ctx context.Context, h host.Host, emitter *Emitter, token string, localPort int, opts Options) error {
 	defer log.Println("Shutdown completed.")
 	ctx, cancel := context.WithCancel(ctx)
@@ -56,21 +54,25 @@ func RunClient(ctx context.Context, h host.Host, emitter *Emitter, token string,
 		return fmt.Errorf("connect to peer %s: %w", target, err)
 	}
 
-	env, err := newCascadeEnv(opts)
+	neg, err := newNegotiator(opts)
 	if err != nil {
 		return err
 	}
+	h.ConnManager().Protect(target, sessionTag)
+	defer h.ConnManager().Unprotect(target, sessionTag)
+
 	s, err := p2p.OpenSignalStream(ctx, h, target, p2p.NegotiateProtocolID)
 	if err != nil {
 		return err
 	}
-	p, err := env.negotiateClient(ctx, s, target.String())
+	path, plane, err := neg.negotiateClient(ctx, s, target.String(), func() *floorPipe {
+		return newClientFloor(ctx, h, target, opts.P2P)
+	})
 	if err != nil {
 		return err
 	}
-	logTierSelected(p.id)
-	// p.pipe is replaced on the floor, so the deferred close must read it late.
-	defer func() { _ = p.close() }()
+	logTierSelected(path)
+	defer plane.Close()
 
 	if opts.P2P.DHTMode == p2p.DHTCloseAfterConnect {
 		err := clientDHT.Close()
@@ -81,17 +83,7 @@ func RunClient(ctx context.Context, h host.Host, emitter *Emitter, token string,
 		log.Println("Client DHT closed after discovery and connection")
 	}
 
-	h.ConnManager().Protect(target, sessionTag)
-	defer h.ConnManager().Unprotect(target, sessionTag)
-
-	stack, err := openDataPlane(ctx, h, target, opts.P2P, &p)
-	if err != nil {
-		sendBye(s)
-		return err
-	}
-	defer stack.Close()
-
-	dial := func(ctx context.Context) (net.Conn, error) { return stack.Dial(ctx, string(ep.Network())) }
+	dial := func(ctx context.Context) (net.Conn, error) { return plane.Dial(ctx, ep.Network()) }
 	forwarder, err := ep.Listen(ctx, localPort, dial)
 	if err != nil {
 		sendBye(s)
@@ -110,7 +102,7 @@ func RunClient(ctx context.Context, h host.Host, emitter *Emitter, token string,
 	wg.Go(func() {
 		select {
 		case <-gone:
-		case <-stack.Done():
+		case <-plane.Done():
 		case <-ctx.Done():
 			return
 		}
@@ -132,7 +124,7 @@ func RunClient(ctx context.Context, h host.Host, emitter *Emitter, token string,
 		Action:    CONNECTED,
 		SessionId: h.ID(),
 		Port:      forwarder.Port(),
-		Tier:      p.id,
+		Tier:      path,
 	})
 	wg.Go(forwarder.Serve)
 
@@ -141,16 +133,9 @@ func RunClient(ctx context.Context, h host.Host, emitter *Emitter, token string,
 	return nil
 }
 
-func openDataPlane(ctx context.Context, h host.Host, target peer.ID, cfg p2p.Config, p *plane) (*vnet.Client, error) {
-	if p.id == carrier.Libp2p {
-		p.pipe = newClientFloorPipe(ctx, func(ctx context.Context) (stream, error) {
-			// Never dial: a redial could resurrect a peer the host just disconnected.
-			return p2p.OpenDataStream(network.WithNoDial(ctx, "mtunnel:data"), h, target, cfg)
-		})
-	}
-	stack, err := vnet.NewClient(p.pipe)
-	if err != nil {
-		return nil, fmt.Errorf("start session data plane: %w", err)
-	}
-	return stack, nil
+// newClientFloor never dials: a redial could resurrect a peer the host just disconnected.
+func newClientFloor(ctx context.Context, h host.Host, target peer.ID, cfg p2p.Config) *floorPipe {
+	return newClientFloorPipe(ctx, func(ctx context.Context) (stream, error) {
+		return p2p.OpenDataStream(network.WithNoDial(ctx, "mtunnel:data"), h, target, cfg)
+	})
 }

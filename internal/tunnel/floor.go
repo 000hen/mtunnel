@@ -16,8 +16,8 @@ type floorStream struct {
 	r *bufio.Reader
 }
 
-// floorPipe is the libp2p floor: packets framed with a u16 length on one data stream. Packets sent
-// while the stream is being replaced are dropped for the session netstack to retransmit.
+// floorPipe is the libp2p floor, a quicnet.Pipe: packets framed with a u16 length on one data
+// stream. Packets sent while the stream is being replaced are dropped for QUIC to retransmit.
 type floorPipe struct {
 	streams *slot[*floorStream]
 	stop    context.CancelFunc
@@ -46,6 +46,27 @@ func newClientFloorPipe(ctx context.Context, open func(context.Context) (stream,
 }
 
 func (p *floorPipe) adopt(s stream) { p.streams.adopt(&floorStream{s, bufio.NewReader(s)}) }
+
+// up waits until a stream is up.
+func (p *floorPipe) up(ctx context.Context) error {
+	sl := p.streams
+	for {
+		sl.mu.Lock()
+		cur, closed, changed := sl.cur, sl.closed, sl.changed
+		sl.mu.Unlock()
+		switch {
+		case closed:
+			return net.ErrClosed
+		case cur != nil:
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
 
 // Send drops the packet while no stream is up.
 func (p *floorPipe) Send(packet []byte) error {

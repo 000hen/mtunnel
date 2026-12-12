@@ -2,6 +2,8 @@ package nat
 
 import (
 	"context"
+	"encoding/binary"
+	"net"
 	"reflect"
 	"testing"
 	"time"
@@ -192,11 +194,11 @@ func TestAddRemoteRejectsUnusable(t *testing.T) {
 	}
 }
 
-// TestPunchLoopback drives a complete punch between two agents in this process, in
-// the same order the tunnel does it: gather, swap credentials, connect with exactly
-// one side controlling. It needs no external network because both agents gather
-// loopback host candidates.
-func TestPunchLoopback(t *testing.T) {
+// punchPair drives a complete punch between two agents in this process, in the same order the
+// tunnel does it: gather, swap credentials, connect with exactly one side controlling. It needs
+// no external network because both agents gather loopback host candidates.
+func punchPair(t *testing.T) (client, host *Agent, clientConn, hostConn net.Conn) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -204,13 +206,12 @@ func TestPunchLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New client agent: %v", err)
 	}
-	defer client.Close()
-
-	host, err := New(ctx, offlineConfig())
+	t.Cleanup(func() { _ = client.Close() })
+	host, err = New(ctx, offlineConfig())
 	if err != nil {
 		t.Fatalf("New host agent: %v", err)
 	}
-	defer host.Close()
+	t.Cleanup(func() { _ = host.Close() })
 
 	if err := client.AddRemote(host.Local()); err != nil {
 		t.Fatalf("client AddRemote: %v", err)
@@ -220,39 +221,125 @@ func TestPunchLoopback(t *testing.T) {
 	}
 
 	type result struct {
-		sub *Substrate
-		err error
+		conn net.Conn
+		err  error
 	}
 	// Both sides must be in checks concurrently: neither completes alone.
 	clientOut := make(chan result, 1)
 	hostOut := make(chan result, 1)
 	go func() {
-		sub, err := client.Connect(ctx, true) // client is always the controlling side
-		clientOut <- result{sub, err}
+		conn, err := client.Connect(ctx, true)
+		clientOut <- result{conn, err}
 	}()
 	go func() {
-		sub, err := host.Connect(ctx, false)
-		hostOut <- result{sub, err}
+		conn, err := host.Connect(ctx, false)
+		hostOut <- result{conn, err}
 	}()
-
-	clientRes := <-clientOut
-	hostRes := <-hostOut
+	clientRes, hostRes := <-clientOut, <-hostOut
 	if clientRes.err != nil || hostRes.err != nil {
 		t.Fatalf("punch failed: client=%v host=%v", clientRes.err, hostRes.err)
 	}
+	return client, host, clientRes.conn, hostRes.conn
+}
+
+func readWithin(t *testing.T, c net.Conn, p []byte) (int, error) {
+	t.Helper()
+	type result struct {
+		n   int
+		err error
+	}
+	out := make(chan result, 1)
+	go func() {
+		n, err := c.Read(p)
+		out <- result{n, err}
+	}()
+	select {
+	case r := <-out:
+		return r.n, r.err
+	case <-time.After(10 * time.Second):
+		t.Fatal("Read never returned")
+		return 0, nil
+	}
+}
+
+func TestPunchLoopback(t *testing.T) {
+	_, _, clientConn, hostConn := punchPair(t)
 
 	// A nominated pair is not proof of a usable path; move a payload over it.
 	want := []byte("punched")
-	if _, err := clientRes.sub.Lease().Write(want); err != nil {
+	if _, err := clientConn.Write(want); err != nil {
 		t.Fatalf("write over punched conn: %v", err)
 	}
 	got := make([]byte, len(want)+8)
-	n, err := readWithin(t, hostRes.sub.Lease(), got)
+	n, err := readWithin(t, hostConn, got)
 	if err != nil {
 		t.Fatalf("read over punched conn: %v", err)
 	}
 	if string(got[:n]) != string(want) {
 		t.Fatalf("read %q over punched conn, want %q", got[:n], want)
+	}
+}
+
+// TestSTUNLookalikeWriteIsDropped: a QUIC packet carrying STUN's magic cookie at bytes 4..8 is
+// refused by pion's conn, and a write error would end the QUIC connection on the punched path.
+func TestSTUNLookalikeWriteIsDropped(t *testing.T) {
+	_, _, clientConn, hostConn := punchPair(t)
+
+	lookalike := make([]byte, 40)
+	binary.BigEndian.PutUint32(lookalike[4:8], 0x2112A442)
+	if n, err := clientConn.Write(lookalike); err != nil || n != len(lookalike) {
+		t.Fatalf("write STUN lookalike = %d, %v; want %d, nil", n, err, len(lookalike))
+	}
+
+	want := []byte("after the lookalike")
+	if _, err := clientConn.Write(want); err != nil {
+		t.Fatalf("write after the lookalike: %v", err)
+	}
+	got := make([]byte, 1500)
+	n, err := readWithin(t, hostConn, got)
+	if err != nil {
+		t.Fatalf("read after the lookalike: %v", err)
+	}
+	if string(got[:n]) != string(want) {
+		t.Fatalf("read %q, want %q", got[:n], want)
+	}
+}
+
+// TestCloseReleasesBlockedRead pins what the session's teardown rests on: the conn's deadline
+// setters are stubs, so a Read blocked on it is released only by closing the agent or the conn.
+func TestCloseReleasesBlockedRead(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		close func(agent *Agent, conn net.Conn) error
+	}{
+		{"agent", func(agent *Agent, _ net.Conn) error { return agent.Close() }},
+		{"conn", func(_ *Agent, conn net.Conn) error { return conn.Close() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, host, _, hostConn := punchPair(t)
+
+			read := make(chan error, 1)
+			go func() {
+				_, err := hostConn.Read(make([]byte, 1500))
+				read <- err
+			}()
+			select {
+			case err := <-read:
+				t.Fatalf("Read returned %v with nothing sent", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			if err := tc.close(host, hostConn); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			select {
+			case err := <-read:
+				if err == nil {
+					t.Fatal("Read returned no error after close")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("closing did not release the blocked Read")
+			}
+		})
 	}
 }
 

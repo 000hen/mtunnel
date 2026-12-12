@@ -33,7 +33,7 @@ func RunHost(ctx context.Context, h host.Host, emitter *Emitter, ep endpoint.End
 	}
 	p2p.LogAddrs(h)
 
-	env, err := newCascadeEnv(opts)
+	neg, err := newNegotiator(opts)
 	if err != nil {
 		return err
 	}
@@ -44,7 +44,7 @@ func RunHost(ctx context.Context, h host.Host, emitter *Emitter, ep endpoint.End
 	sessions := NewSessionManager(h.Network(), emitter)
 
 	// Handlers exist before the token does, so no client can arrive to find none.
-	setSessionHandlers(ctx, h, env, sessions, ep, forwardPort)
+	setSessionHandlers(ctx, h, neg, sessions, ep, forwardPort)
 
 	log.Println("Connection Token:")
 	log.Println("-------------")
@@ -63,9 +63,9 @@ func RunHost(ctx context.Context, h host.Host, emitter *Emitter, ep endpoint.End
 	return nil
 }
 
-// A forced tier leaves the floor's data protocol unregistered, so a fallback fails loudly.
-func setSessionHandlers(ctx context.Context, h host.Host, env cascadeEnv, sessions *SessionManager, ep endpoint.Endpoint, port int) {
-	if _, forced := forcedTiers[env.opts.P2P.TunnelMode]; !forced {
+// A punch-only host leaves the floor's data protocol unregistered, so a fallback fails loudly.
+func setSessionHandlers(ctx context.Context, h host.Host, neg negotiator, sessions *SessionManager, ep endpoint.Endpoint, port int) {
+	if neg.opts.P2P.TunnelMode != p2p.TunnelPunch {
 		h.SetStreamHandler(p2p.DataProtocolID, func(s network.Stream) {
 			sessions.adoptData(s.Conn().RemotePeer(), s)
 		})
@@ -79,21 +79,31 @@ func setSessionHandlers(ctx context.Context, h host.Host, env cascadeEnv, sessio
 		}
 		defer sessions.end(remote, sess)
 
-		p, err := env.negotiateHost(sess.ctx, s, remote.String())
-		if err != nil {
-			log.Printf("Tier negotiation with %s failed: %v", remote, err)
-			if p.id != floor.id {
-				_ = s.Reset()
-				return
+		// Watched from the start: negotiation waits on paths libp2p does not carry, which would
+		// otherwise hold this handler until their timeouts after the peer has gone.
+		gone, stopGone := peerGone(h.Network(), remote)
+		defer stopGone()
+		go func() {
+			select {
+			case <-gone:
+				sess.stop()
+			case <-sess.ctx.Done():
 			}
+		}()
+
+		p, err := neg.negotiateHost(sess.ctx, s, sess.floor, ep.Network(), remote.String())
+		if err != nil {
+			log.Printf("Path negotiation with %s failed: %v", remote, err)
+			_ = s.Reset()
+			return
 		}
-		logTierSelected(p.id)
+		logTierSelected(p.path)
 		// Protection isn't refcounted: a per-stream tag stops an unwinding session's Unprotect
 		// stripping its successor's.
 		tag := sessionTag + "/" + s.ID()
 		h.ConnManager().Protect(remote, tag)
 		defer h.ConnManager().Unprotect(remote, tag)
-		sessions.servePeer(sess, s, p, ep, port, err != nil)
+		sessions.servePeer(sess, s, p, ep, port)
 	})
 	h.SetStreamHandler(p2p.ControlProtocolID, func(s network.Stream) {
 		sessions.adoptControl(s.Conn().RemotePeer(), s)

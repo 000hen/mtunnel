@@ -30,14 +30,14 @@ func main() {
 	connectionModeFlag := flag.String("connection-mode", "direct-first", "Policy for the libp2p floor's data stream: direct-only, direct-first, or relay-only")
 	transportFlag := flag.String("transport", "default", "libp2p transport: default (TCP and QUIC), quic, or tcp")
 	dhtModeFlag := flag.String("dht-mode", "close-after-connect", "Client DHT lifecycle: close-after-connect, no-refresh, or current")
-	tunnelModeFlag := flag.String("tunnel-mode", "auto", "Tunnel data-plane tier: auto (cascade wireguard -> quic -> libp2p), wireguard or quic (forced, no fallback), or libp2p (floor only)")
+	tunnelModeFlag := flag.String("tunnel-mode", "auto", "Session data path: auto (punched UDP path, falling back to the libp2p floor), punch (punched path only), or libp2p (floor only)")
 	directTimeout := flag.Duration("direct-timeout", 15*time.Second, "Time to wait for a direct floor data stream before explicit relay fallback")
 	relaysFlag := flag.String("relays", "", "Comma-separated dedicated relay multiaddresses ending in /p2p/<peer-id> (host only)")
 	stunServersFlag := flag.String("stun-servers", "", "Comma-separated STUN server URLs for NAT traversal; empty uses the built-in public defaults")
 	punchTimeout := flag.Duration("punch-timeout", nat.DefaultTimeout, "Time budget for the NAT hole punch's connectivity checks")
 	punchGatherTimeout := flag.Duration("punch-gather-timeout", nat.DefaultGatherTimeout, "Time budget for NAT candidate gathering (STUN); shorter than -punch-timeout because a gather that will work finishes in well under a second")
-	punchAttempts := flag.Uint("punch-attempts", uint(tunnel.DefaultPunchAttempts), "How many times to attempt the NAT hole punch before falling back to the libp2p relay; the effective count is the lower of the two peers'")
-	handshakeTimeout := flag.Duration("handshake-timeout", tunnel.DefaultHandshakeTimeout, "Time budget for a tunnel tier's own handshake once the NAT punch has succeeded, before falling back")
+	punchAttempts := flag.Uint("punch-attempts", uint(tunnel.DefaultPunchAttempts), "How many times to attempt the NAT hole punch before falling back to the libp2p floor; the effective count is the lower of the two peers'")
+	handshakeTimeout := flag.Duration("handshake-timeout", tunnel.DefaultHandshakeTimeout, "Time budget for the QUIC handshake over the punched path once the NAT punch has succeeded, before falling back to the libp2p floor; the effective budget is the higher of the two peers'")
 
 	flag.Parse()
 
@@ -84,12 +84,18 @@ func main() {
 			log.Fatalf("%s must be positive", c.name)
 		}
 	}
+	if *directTimeout > tunnel.MaxDirectTimeout {
+		log.Fatalf("Direct timeout must be at most %v, leaving the floor's data stream time for its relay fallback", tunnel.MaxDirectTimeout)
+	}
+	if *handshakeTimeout > tunnel.MaxHandshakeTimeout {
+		log.Fatalf("Handshake timeout must be at most %v", tunnel.MaxHandshakeTimeout)
+	}
 	// The count travels as a uint8; truncating it would desync the lockstep retry.
 	if *punchAttempts < 1 || *punchAttempts > math.MaxUint8 {
 		log.Fatalf("Punch attempts must be between 1 and %d", math.MaxUint8)
 	}
 	if *diagnostic {
-		// Debug level: the carriers' per-packet logs only belong in a diagnostic run.
+		// Debug level: pion's ICE logs only belong in a diagnostic run.
 		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	}
 	p2pConfig := p2p.Config{

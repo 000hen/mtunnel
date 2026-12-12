@@ -11,11 +11,15 @@ import (
 	"testing"
 	"time"
 
-	"mtunnel-libp2p/internal/carrier"
+	"mtunnel-libp2p/internal/endpoint"
+	"mtunnel-libp2p/internal/p2p"
+	"mtunnel-libp2p/internal/quicnet"
 
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/test"
+	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 )
 
 // fakeNetwork embeds the interface so only what SessionManager calls needs implementing; a new
@@ -119,10 +123,10 @@ func begin(t *testing.T, sm *SessionManager, id peer.ID) *session {
 }
 
 // serveFake attaches a session whose handler, like the real one, returns once the session is stopped.
-func serveFake(t *testing.T, sm *SessionManager, id peer.ID, l *link, fp *floorPipe) *session {
+func serveFake(t *testing.T, sm *SessionManager, id peer.ID, l *link) *session {
 	t.Helper()
 	sess := begin(t, sm, id)
-	sess.link, sess.floor, sess.tier, sess.addr = l, fp, carrier.WireGuard, testAddr
+	sess.link, sess.path, sess.addr = l, PathPunch, testAddr
 	sm.attach(id, sess)
 	go func() {
 		<-sess.ctx.Done()
@@ -159,14 +163,14 @@ func inBackground(f func()) <-chan struct{} {
 }
 
 // TestAttachReportsSession covers what the CONNECTED event tells an operator: one event per
-// session, naming the tier its traffic actually rides and where the peer is.
+// session, naming the path its traffic actually rides and where the peer is.
 func TestAttachReportsSession(t *testing.T) {
 	t.Parallel()
 	sm, _, ev := newTestManager(t)
 	id := testPeer(t)
 
 	sess := begin(t, sm, id)
-	sess.tier, sess.addr = carrier.WireGuard, testAddr
+	sess.path, sess.addr = PathPunch, testAddr
 	sm.attach(id, sess)
 	if got := sm.List(); !slices.Equal(got, []peer.ID{id}) {
 		t.Errorf("List = %v, want the attached session", got)
@@ -177,8 +181,8 @@ func TestAttachReportsSession(t *testing.T) {
 	if got := ev.actions(t); !slices.Equal(got, []Action{CONNECTED, DISCONNECT}) {
 		t.Fatalf("emitted %v, want one CONNECTED then one DISCONNECT", got)
 	}
-	if emitted[0].Tier != carrier.WireGuard || emitted[0].Addr != testAddr || emitted[0].SessionId != id {
-		t.Errorf("CONNECTED = %+v, want tier %q, addr %q, session %s", emitted[0], carrier.WireGuard, testAddr, id)
+	if emitted[0].Tier != PathPunch || emitted[0].Addr != testAddr || emitted[0].SessionId != id {
+		t.Errorf("CONNECTED = %+v, want tier %q, addr %q, session %s", emitted[0], PathPunch, testAddr, id)
 	}
 }
 
@@ -293,13 +297,13 @@ func TestHandlersRefusedAfterShutdown(t *testing.T) {
 }
 
 // TestRemoveStopsSession covers the operator DISCONNECT path: closing the peer's libp2p connection
-// does not reach a data plane that is not made of libp2p streams.
+// does not reach a punched path that is not made of libp2p streams.
 func TestRemoveStopsSession(t *testing.T) {
 	t.Parallel()
 	sm, net, ev := newTestManager(t)
 	id := testPeer(t)
 
-	sess := serveFake(t, sm, id, newLink(nopStream{}), nil)
+	sess := serveFake(t, sm, id, newLink(nopStream{}))
 	sm.Remove(id)
 	requireStopped(t, sess)
 	// The handler's own end must not emit a second DISCONNECT.
@@ -337,7 +341,7 @@ func TestRemoveSendsBye(t *testing.T) {
 	id := testPeer(t)
 
 	local, remote := streamPair(t)
-	serveFake(t, sm, id, newLink(local), nil)
+	serveFake(t, sm, id, newLink(local))
 	sm.Remove(id)
 
 	if got := readAll(t, remote); got != byeFrame {
@@ -358,7 +362,7 @@ func TestShutdownByesAndStopsEveryPeer(t *testing.T) {
 	var ends []peerEnd
 	for range 2 {
 		local, remote := streamPair(t)
-		ends = append(ends, peerEnd{remote, serveFake(t, sm, test.RandPeerIDFatal(t), newLink(local), nil)})
+		ends = append(ends, peerEnd{remote, serveFake(t, sm, test.RandPeerIDFatal(t), newLink(local))})
 	}
 	requireReturns(t, inBackground(sm.Shutdown), "Shutdown")
 
@@ -383,52 +387,185 @@ func floorHolds(p *floorPipe, s stream) bool {
 	return cur != nil && cur.stream == s
 }
 
-func requireParked(t *testing.T, done <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-done:
-		t.Fatal("adoptData returned instead of waiting on the negotiation in flight")
-	case <-time.After(100 * time.Millisecond):
-	}
-}
-
-// TestAdoptDataWaitsForAttach: the client opens its data stream as soon as its own negotiation
-// ends, which can be before the host's session attaches.
-func TestAdoptDataWaitsForAttach(t *testing.T) {
+// TestAdoptDataAdoptsAtOnce: the client opens its data stream before the floor's QUIC handshake,
+// so the host's session cannot attach until it has adopted one.
+func TestAdoptDataAdoptsAtOnce(t *testing.T) {
 	t.Parallel()
 	sm, _, _ := newTestManager(t)
 	id := testPeer(t)
 
 	sess := begin(t, sm, id)
 	stream := &floorStreamStub{}
-	done := inBackground(func() { sm.adoptData(id, stream) })
-	requireParked(t, done)
-	sess.link, sess.floor, sess.tier = newLink(nopStream{}), newFloorPipe(), carrier.Libp2p
-	sm.attach(id, sess)
-
-	requireReturns(t, done, "adoptData")
+	sm.adoptData(id, stream)
 	if !floorHolds(sess.floor, stream) {
-		t.Fatal("stream did not reach the session")
+		t.Fatal("a negotiating session's floor did not take the stream")
 	}
 	sm.end(id, sess)
+	if stream.resets != 1 {
+		t.Fatalf("stream reset %d times when its session ended, want 1", stream.resets)
+	}
 }
 
-// TestAdoptDataWakesWhenNegotiationFails: a data stream parked on a negotiation that then fails is
-// reset at once.
-func TestAdoptDataWakesWhenNegotiationFails(t *testing.T) {
+// TestAdoptDataWithoutSessionResets: a data stream from a peer with no session is reset at once.
+func TestAdoptDataWithoutSessionResets(t *testing.T) {
 	t.Parallel()
 	sm, _, _ := newTestManager(t)
 	id := testPeer(t)
 
 	sess := begin(t, sm, id)
-	stream := &floorStreamStub{}
-	done := inBackground(func() { sm.adoptData(id, stream) })
-	requireParked(t, done)
 	sm.end(id, sess)
-
-	requireReturns(t, done, "adoptData")
+	stream := &floorStreamStub{}
+	sm.adoptData(id, stream)
 	if stream.resets != 1 {
 		t.Fatalf("stream reset %d times, want 1", stream.resets)
+	}
+}
+
+// hostFixture is the production host handlers on a mocknet peer connected to a client peer.
+type hostFixture struct {
+	mn       mocknet.Mocknet
+	client   host.Host
+	host     host.Host
+	sessions *SessionManager
+	events   *events
+}
+
+func newHostFixture(t *testing.T, ctx context.Context, neg negotiator) *hostFixture {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("mocknet integration")
+	}
+	mn := mocknet.New()
+	t.Cleanup(func() { _ = mn.Close() })
+	clientH, err := mn.GenPeer()
+	if err != nil {
+		t.Fatalf("generate peer: %v", err)
+	}
+	hostH, err := mn.GenPeer()
+	if err != nil {
+		t.Fatalf("generate peer: %v", err)
+	}
+	if _, err := mn.LinkPeers(clientH.ID(), hostH.ID()); err != nil {
+		t.Fatalf("link peers: %v", err)
+	}
+	if _, err := mn.ConnectPeers(clientH.ID(), hostH.ID()); err != nil {
+		t.Fatalf("connect peers: %v", err)
+	}
+	ep, err := endpoint.Parse("tcp")
+	if err != nil {
+		t.Fatalf("endpoint: %v", err)
+	}
+	ev := &events{}
+	sessions := NewSessionManager(hostH.Network(), NewEmitter(ev))
+	setSessionHandlers(ctx, hostH, neg, sessions, ep, echoService(t))
+	t.Cleanup(sessions.Shutdown)
+	return &hostFixture{mn: mn, client: clientH, host: hostH, sessions: sessions, events: ev}
+}
+
+// negotiate runs the client's side as RunClient does and counts the floors it opens.
+func (f *hostFixture) negotiate(t *testing.T, ctx context.Context, neg negotiator) (Path, *quicnet.Client, network.Stream, int) {
+	t.Helper()
+	target := f.host.ID()
+	s, err := p2p.OpenSignalStream(ctx, f.client, target, p2p.NegotiateProtocolID)
+	if err != nil {
+		t.Fatalf("open negotiate stream: %v", err)
+	}
+	floors := 0
+	path, plane, err := neg.negotiateClient(ctx, s, target.String(), func() *floorPipe {
+		floors++
+		return newClientFloor(ctx, f.client, target, p2p.Config{ConnectionMode: p2p.ConnectionDirectFirst})
+	})
+	if err != nil {
+		t.Fatalf("negotiate: %v", err)
+	}
+	t.Cleanup(func() { _ = plane.Close() })
+	return path, plane, s, floors
+}
+
+// handlersDone waits for every host handler to return.
+func (f *hostFixture) handlersDone(t *testing.T) {
+	t.Helper()
+	requireReturns(t, inBackground(f.sessions.handlers.Wait), "the host's session handler")
+}
+
+// punchingNegotiators are a client and host whose punches land a loopback UDP pair.
+func punchingNegotiators(t *testing.T, clientMode, hostMode p2p.TunnelMode) (client, host negotiator) {
+	t.Helper()
+	clientConn, hostConn := udpPair(t)
+	client, host = testNegotiator(t, negotiateOptions(clientMode)), testNegotiator(t, negotiateOptions(hostMode))
+	client.newAgent, host.newAgent = fixedAgent(clientConn, "client"), fixedAgent(hostConn, "host")
+	return client, host
+}
+
+// TestServedSessionReportsOnce runs the production host over mocknet and ends an attached session
+// each way it can end on its own: one CONNECTED and one DISCONNECT, whichever it was.
+func TestServedSessionReportsOnce(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		end  func(t *testing.T, f *hostFixture, plane *quicnet.Client, s network.Stream)
+	}{
+		{"client closes its QUIC session", func(t *testing.T, _ *hostFixture, plane *quicnet.Client, _ network.Stream) {
+			_ = plane.Close()
+		}},
+		{"client says Bye", func(t *testing.T, _ *hostFixture, _ *quicnet.Client, s network.Stream) {
+			newLink(s).bye()
+		}},
+		{"libp2p reports the peer gone", func(t *testing.T, f *hostFixture, _ *quicnet.Client, _ network.Stream) {
+			if err := f.mn.DisconnectPeers(f.client.ID(), f.host.ID()); err != nil {
+				t.Fatalf("disconnect: %v", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 4*linkTestTimeout)
+			defer cancel()
+			clientNeg, hostNeg := punchingNegotiators(t, p2p.TunnelAuto, p2p.TunnelAuto)
+			f := newHostFixture(t, ctx, hostNeg)
+
+			path, plane, s, _ := f.negotiate(t, ctx, clientNeg)
+			if path != PathPunch {
+				t.Fatalf("negotiated %q, want %q", path, PathPunch)
+			}
+			waitSession(t, f.sessions, f.client)
+			tc.end(t, f, plane, s)
+			f.handlersDone(t)
+			f.sessions.Shutdown()
+
+			if got := f.events.actions(t); !slices.Equal(got, []Action{CONNECTED, DISCONNECT}) {
+				t.Fatalf("emitted %v, want one CONNECTED then one DISCONNECT", got)
+			}
+		})
+	}
+}
+
+// TestNegotiationStopsWhenPeerGoes: a host negotiating with a peer that libp2p reports gone stops
+// at once, rather than waiting out a path the peer will never open. Here that is the floor, whose
+// data stream never comes.
+func TestNegotiationStopsWhenPeerGoes(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*linkTestTimeout)
+	defer cancel()
+	floorOnly := negotiateOptions(p2p.TunnelLibp2p)
+	f := newHostFixture(t, ctx, testNegotiator(t, floorOnly))
+
+	s, err := p2p.OpenSignalStream(ctx, f.client, f.host.ID(), p2p.NegotiateProtocolID)
+	if err != nil {
+		t.Fatalf("open negotiate stream: %v", err)
+	}
+	if err := swap(ctx, s, testNegotiator(t, floorOnly).hello(), &Hello{}); err != nil {
+		t.Fatalf("swap Hello: %v", err)
+	}
+	// Give the host time to move on from the Hello to waiting for the floor.
+	time.Sleep(100 * time.Millisecond)
+	if err := f.mn.DisconnectPeers(f.client.ID(), f.host.ID()); err != nil {
+		t.Fatalf("disconnect: %v", err)
+	}
+	f.handlersDone(t)
+	if got := f.events.actions(t); len(got) != 0 {
+		t.Errorf("emitted %v for a session that never attached, want nothing", got)
 	}
 }
 
@@ -439,7 +576,7 @@ func TestControlReopenAfterRemoveGetsBye(t *testing.T) {
 	sm, _, _ := newTestManager(t)
 	id := testPeer(t)
 
-	serveFake(t, sm, id, newLink(nopStream{}), nil)
+	serveFake(t, sm, id, newLink(nopStream{}))
 	sm.Remove(id)
 
 	local, remote := streamPair(t)

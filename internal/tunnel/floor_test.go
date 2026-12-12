@@ -31,7 +31,7 @@ func (s *floorStreamStub) Reset() error                     { s.resets++; return
 func (s *floorStreamStub) SetWriteDeadline(time.Time) error { return nil }
 
 // TestFloorPipeDropsWithoutStream: across the gap between a lost stream and its replacement
-// the pipe drops packets rather than failing, so the netstack above retransmits through it.
+// the pipe drops packets rather than failing, so QUIC above retransmits through it.
 func TestFloorPipeDropsWithoutStream(t *testing.T) {
 	t.Parallel()
 	p := newFloorPipe()
@@ -78,8 +78,53 @@ func TestFloorPipeDropsWithoutStream(t *testing.T) {
 	}
 }
 
+// TestFloorPipeUp: the client dials the floor only once a stream is up.
+func TestFloorPipeUp(t *testing.T) {
+	t.Parallel()
+
+	t.Run("waits for the first stream", func(t *testing.T) {
+		t.Parallel()
+		p := newFloorPipe()
+		defer p.Close()
+		up := make(chan error, 1)
+		go func() { up <- p.up(context.Background()) }()
+		select {
+		case err := <-up:
+			t.Fatalf("up returned %v with no stream", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		p.adopt(&floorStreamStub{r: bytes.NewReader(nil)})
+		select {
+		case err := <-up:
+			if err != nil {
+				t.Fatalf("up = %v once a stream was adopted", err)
+			}
+		case <-time.After(linkTestTimeout):
+			t.Fatal("up never saw the adopted stream")
+		}
+	})
+	t.Run("gives up with its context", func(t *testing.T) {
+		t.Parallel()
+		p := newFloorPipe()
+		defer p.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if err := p.up(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("up = %v, want context.DeadlineExceeded", err)
+		}
+	})
+	t.Run("ends when closed", func(t *testing.T) {
+		t.Parallel()
+		p := newFloorPipe()
+		_ = p.Close()
+		if err := p.up(context.Background()); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("up = %v, want net.ErrClosed", err)
+		}
+	})
+}
+
 // TestFloorSurvivesDataStreamLoss runs the production host handlers and the client's
-// floor over mocknet, with a forwarded TCP connection open across the loss of the data
+// floor, with its QUIC session, over mocknet, with a forwarded TCP connection open across the loss of the data
 // stream. Both ways it is lost in the field are covered: a reset, and the connection
 // carrying it closing while another remains, which is what a relay-to-direct migration
 // looks like. The session and the TCP connection must both survive.
@@ -115,7 +160,7 @@ func TestFloorSurvivesDataStreamLoss(t *testing.T) {
 				t.Fatalf("endpoint: %v", err)
 			}
 			sessions := NewSessionManager(hostH.Network(), NewEmitter(io.Discard))
-			setSessionHandlers(ctx, hostH, testEnv(t, Options{P2P: cfg}), sessions, ep, echoService(t))
+			setSessionHandlers(ctx, hostH, testNegotiator(t, Options{P2P: cfg}), sessions, ep, echoService(t))
 			t.Cleanup(sessions.Shutdown)
 
 			target := hostH.ID()
@@ -123,19 +168,17 @@ func TestFloorSurvivesDataStreamLoss(t *testing.T) {
 			if err != nil {
 				t.Fatalf("open negotiate stream: %v", err)
 			}
-			p, err := testEnv(t, Options{P2P: cfg}).negotiateClient(ctx, s, target.String())
-			if err != nil || p.id != floor.id {
-				t.Fatalf("negotiate = %q, %v; want the floor", p.id, err)
+			path, plane, err := testNegotiator(t, Options{P2P: cfg}).negotiateClient(ctx, s, target.String(), func() *floorPipe {
+				return newClientFloor(ctx, clientH, target, cfg)
+			})
+			if err != nil || path != PathLibp2p {
+				t.Fatalf("negotiate = %q, %v; want the floor", path, err)
 			}
-			stack, err := openDataPlane(ctx, clientH, target, cfg, &p)
-			if err != nil {
-				t.Fatalf("open data plane: %v", err)
-			}
-			t.Cleanup(func() { _ = stack.Close() })
+			t.Cleanup(func() { _ = plane.Close() })
 			control, ended := clientLink(ctx, clientH, target, s)
 			defer control.close()
 
-			forwarder, err := ep.Listen(ctx, 0, func(ctx context.Context) (net.Conn, error) { return stack.Dial(ctx, "tcp") })
+			forwarder, err := ep.Listen(ctx, 0, func(ctx context.Context) (net.Conn, error) { return plane.Dial(ctx, endpoint.TCP) })
 			if err != nil {
 				t.Fatalf("listen: %v", err)
 			}

@@ -7,29 +7,29 @@ import (
 	"net"
 	"sync"
 
-	"mtunnel-libp2p/internal/carrier"
 	"mtunnel-libp2p/internal/endpoint"
-	"mtunnel-libp2p/internal/vnet"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 type session struct {
-	ctx   context.Context
-	stop  context.CancelFunc
-	ready chan struct{} // closed at attach, after which link, floor, tier and addr stay fixed
+	ctx  context.Context
+	stop context.CancelFunc
+	// floor exists from begin, so the client's data streams are adopted the moment they arrive;
+	// the host's QUIC session takes it over if the session settles on the floor.
+	floor *floorPipe
 
 	attached bool // guarded by SessionManager.mu
-	link     *link
-	floor    *floorPipe // set only on the floor, where the client's data streams are adopted
-	tier     carrier.ID
-	addr     string
+	// Set before attach and fixed after it.
+	link *link
+	path Path
+	addr string
 }
 
 // SessionManager tracks one session per peer, from its negotiate stream until its handler returns.
-// It emits exactly one CONNECTED when a session attaches and one DISCONNECT when it ends, however
-// many virtual connections it carries.
+// It emits exactly one CONNECTED when a session attaches, after its QUIC handshake, and one
+// DISCONNECT when it ends, however many connections it carries.
 type SessionManager struct {
 	mu       sync.Mutex
 	sessions map[peer.ID]*session
@@ -55,7 +55,7 @@ func (sm *SessionManager) begin(ctx context.Context, id peer.ID) *session {
 	}
 	sm.handlers.Add(1)
 	ctx, stop := context.WithCancel(ctx)
-	sess := &session{ctx: ctx, stop: stop, ready: make(chan struct{})}
+	sess := &session{ctx: ctx, stop: stop, floor: newFloorPipe()}
 	sm.sessions[id] = sess
 	return sess
 }
@@ -64,6 +64,7 @@ func (sm *SessionManager) begin(ctx context.Context, id peer.ID) *session {
 // may already hold the peer's entry.
 func (sm *SessionManager) end(id peer.ID, sess *session) {
 	sess.stop()
+	_ = sess.floor.Close()
 	sm.mu.Lock()
 	if sm.sessions[id] == sess {
 		delete(sm.sessions, id)
@@ -82,8 +83,7 @@ func (sm *SessionManager) attach(id peer.ID, sess *session) {
 		return
 	}
 	sess.attached = true
-	close(sess.ready)
-	sm.emitter.Emit(Output{Action: CONNECTED, SessionId: id, Addr: sess.addr, Tier: sess.tier})
+	sm.emitter.Emit(Output{Action: CONNECTED, SessionId: id, Addr: sess.addr, Tier: sess.path})
 }
 
 // adoptControl swaps a reopened control stream into its peer's session. A peer still negotiating is
@@ -103,24 +103,17 @@ func (sm *SessionManager) adoptControl(id peer.ID, s stream) {
 	}
 }
 
-// adoptData hands a client's floor data stream to its session. The client opens it as soon as its
-// own negotiation ends, which can be before the host's session attaches, so it waits for the attach
-// rather than costing the client a reopen interval.
+// adoptData hands a client's floor data stream to its session at once: the client opens it before
+// the floor's QUIC handshake, so the host's session cannot attach until it has one.
 func (sm *SessionManager) adoptData(id peer.ID, s stream) {
 	sm.mu.Lock()
 	sess := sm.sessions[id]
 	sm.mu.Unlock()
-	if sess != nil {
-		select {
-		case <-sess.ready:
-			if sess.floor != nil {
-				sess.floor.adopt(s)
-				return
-			}
-		case <-sess.ctx.Done():
-		}
+	if sess == nil {
+		_ = s.Reset()
+		return
 	}
-	_ = s.Reset()
+	sess.floor.adopt(s)
 }
 
 func (sm *SessionManager) Remove(id peer.ID) {
@@ -174,54 +167,35 @@ func (sm *SessionManager) Shutdown() {
 	sm.handlers.Wait()
 }
 
-// servePeer runs sess until it ends. desynced: the negotiate stream is reset only after the peer is
-// attached, because the reset prompts the client to reopen its control link, and a reopen arriving
-// before attach is reset rather than adopted.
-func (sm *SessionManager) servePeer(sess *session, s network.Stream, p plane, ep endpoint.Endpoint, port int, desynced bool) {
+// servePeer runs sess until it ends.
+func (sm *SessionManager) servePeer(sess *session, s network.Stream, p hostPlane, ep endpoint.Endpoint, port int) {
 	remote := s.Conn().RemotePeer()
-	sess.link, sess.tier, sess.addr = newLink(s), p.id, s.Conn().RemoteMultiaddr().String()
-	if p.id == carrier.Libp2p {
-		sess.floor = newFloorPipe()
-		p.pipe = sess.floor
-	}
-	defer p.close()
-	stack, err := vnet.NewHost(p.pipe, string(ep.Network()))
-	if err != nil {
-		log.Printf("Session data plane for %s failed: %v", remote, err)
-		_ = s.Reset()
-		return
-	}
-	// May race the watcher's close below; stack.Close runs once and both wait for it.
-	defer stack.Close()
+	sess.link, sess.path, sess.addr = newLink(s), p.path, s.Conn().RemoteMultiaddr().String()
+	// May race the watcher's close below; Close is idempotent.
+	defer p.host.Close()
 	sm.attach(remote, sess)
-	if desynced {
-		_ = s.Reset()
-	}
 
-	gone, stopGone := peerGone(sm.network, remote)
-	defer stopGone()
 	go func() {
 		sess.link.run()
 		sess.stop()
 	}()
 	go func() {
 		select {
-		case <-gone:
-		case <-stack.Done():
+		case <-p.host.Done():
 		case <-sess.ctx.Done():
 		}
 		sess.stop()
 		sess.link.close()
-		_ = stack.Close()
+		_ = p.host.Close()
 	}()
 
 	var forwards sync.WaitGroup
 	defer forwards.Wait()
 	for {
-		c, err := stack.Accept()
+		c, err := p.host.Accept()
 		if err != nil {
 			if sess.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
-				log.Printf("Virtual listener for %s stopped: %v", remote, err)
+				log.Printf("Session listener for %s stopped: %v", remote, err)
 			}
 			sess.stop()
 			return

@@ -1,41 +1,38 @@
 package tunnel
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
-	"maps"
 	"net"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
-	"mtunnel-libp2p/internal/carrier"
 	"mtunnel-libp2p/internal/nat"
 	"mtunnel-libp2p/internal/p2p"
 )
 
-func testEnv(t *testing.T, opts Options) cascadeEnv {
+func testNegotiator(t testing.TB, opts Options) negotiator {
 	t.Helper()
-	env, err := newCascadeEnv(opts)
+	n, err := newNegotiator(opts)
 	if err != nil {
-		t.Fatalf("build cascade env: %v", err)
+		t.Fatalf("build negotiator: %v", err)
 	}
-	return env
+	return n
 }
 
 func testHello(t *testing.T, mode p2p.TunnelMode) Hello {
 	t.Helper()
-	return testEnv(t, Options{P2P: p2p.Config{TunnelMode: mode}}).hello()
+	return testNegotiator(t, Options{P2P: p2p.Config{TunnelMode: mode}}).hello()
 }
 
 // connPair returns the two ends of a loopback TCP connection, closed automatically
 // when the test finishes. A real socket, not net.Pipe: the Hello swap is symmetric
-// (both sides send before either receives), which needs a buffered substrate - the
+// (both sides send before either receives), which needs a buffered transport - the
 // same reason wire_test.go uses loopback TCP.
-func connPair(t *testing.T) (net.Conn, net.Conn) {
+func connPair(t testing.TB) (net.Conn, net.Conn) {
 	t.Helper()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -101,7 +98,7 @@ type fakePunchAgent struct {
 	connectErr error
 
 	mu     sync.Mutex
-	sub    *nat.Substrate // what Connect hands out; a dead one when unset
+	conn   net.Conn // what Connect hands out; a dead one when unset
 	closed int
 }
 
@@ -109,26 +106,26 @@ func (f *fakePunchAgent) Local() nat.Credentials { return f.local }
 
 func (f *fakePunchAgent) AddRemote(nat.Credentials) error { return nil }
 
-func (f *fakePunchAgent) Connect(context.Context, bool) (*nat.Substrate, error) {
+func (f *fakePunchAgent) Connect(context.Context, bool) (net.Conn, error) {
 	if f.connectErr != nil {
 		return nil, f.connectErr
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.sub == nil {
+	if f.conn == nil {
 		conn, peer := net.Pipe()
 		_ = peer.Close()
-		f.sub = nat.NewSubstrate(conn)
+		f.conn = conn
 	}
-	return f.sub, nil
+	return f.conn, nil
 }
 
 func (f *fakePunchAgent) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closed++
-	if f.sub != nil {
-		return f.sub.Close()
+	if f.conn != nil {
+		return f.conn.Close()
 	}
 	return nil
 }
@@ -201,15 +198,15 @@ func runPunchPair(t *testing.T, attempts uint8, client, host *scriptedAgents) (c
 	opts := Options{PunchTimeout: time.Second, PunchAttempts: attempts}
 
 	type outcome struct {
-		side  string
-		agent punchAgent
-		err   error
+		side string
+		conn net.Conn
+		err  error
 	}
 	done := make(chan outcome, 2)
-	run := func(side string, conn net.Conn, controlling bool, agents *scriptedAgents) {
-		env := cascadeEnv{opts: opts, newAgent: agents.factory()}
-		agent, _, err := env.punch(context.Background(), conn, controlling, "peer-"+side, attempts)
-		done <- outcome{side: side, agent: agent, err: err}
+	run := func(side string, rw net.Conn, controlling bool, agents *scriptedAgents) {
+		n := negotiator{opts: opts, newAgent: agents.factory()}
+		conn, err := n.punch(context.Background(), rw, controlling, "peer-"+side, attempts)
+		done <- outcome{side: side, conn: conn, err: err}
 	}
 	go run("client", clientConn, true, client)
 	go run("host", hostConn, false, host)
@@ -219,13 +216,13 @@ func runPunchPair(t *testing.T, attempts uint8, client, host *scriptedAgents) (c
 		select {
 		case got := <-done:
 			seen = append(seen, got.side)
-			// Whatever the verdict, a punch that returns must not leave a substrate
+			// Whatever the verdict, a punch that returns must not leave a conn
 			// behind for a caller that was handed an error.
-			if got.err != nil && got.agent != nil {
-				t.Errorf("%s returned an error and an agent; the agent should have been released", got.side)
+			if got.err != nil && got.conn != nil {
+				t.Errorf("%s returned an error and a conn; the conn should have been released", got.side)
 			}
-			if got.agent != nil {
-				t.Cleanup(func() { _ = got.agent.Close() })
+			if got.conn != nil {
+				t.Cleanup(func() { _ = got.conn.Close() })
 			}
 			if got.side == "client" {
 				clientErr = got.err
@@ -244,7 +241,7 @@ func runPunchPair(t *testing.T, attempts uint8, client, host *scriptedAgents) (c
 //
 // The asymmetric rows are the point. Each side runs its own ICE agent against its own
 // NAT, so "did the punch work" has two answers, and a side that acted on its own answer
-// alone would go on to send an Attempt while its peer looped back to gather - two
+// alone would go on to a QUIC handshake while its peer looped back to gather - two
 // message types crossing on one stream, which is a hang rather than a fallback.
 func TestPunchRetriesInLockstep(t *testing.T) {
 	t.Parallel()
@@ -273,7 +270,7 @@ func TestPunchRetriesInLockstep(t *testing.T) {
 		},
 		{
 			// The host is the one that failed, but the client retries too - and had to
-			// throw away a substrate that worked, because a substrate the peer does not
+			// throw away a conn that worked, because a conn the peer does not
 			// share is not one.
 			name:       "host fails once then lands",
 			attempts:   2,
@@ -292,13 +289,11 @@ func TestPunchRetriesInLockstep(t *testing.T) {
 			wantAgents:  2,
 		},
 		{
-			// One attempt is wire-identical to a peer predating the field: no outcome
-			// swap at all. The asymmetry is not repaired - it cannot be, with nothing
-			// exchanged - but neither side may hang on it.
+			// A single attempt still swaps its outcome, so the host drops a punch only it landed.
 			name:        "a single agreed attempt does not retry",
 			attempts:    1,
 			clientFails: []bool{true},
-			wantErr:     false, // only the host lands; asserted per-side below
+			wantErr:     true,
 			wantAgents:  1,
 		},
 	}
@@ -315,19 +310,7 @@ func TestPunchRetriesInLockstep(t *testing.T) {
 				t.Errorf("agents issued = client %d / host %d, want %d each", len(clientAgents), len(hostAgents), tt.wantAgents)
 			}
 
-			if tt.attempts == 1 {
-				// Without the swap each side reports only what it saw itself, which is
-				// exactly the behaviour this pairing is meant to preserve.
-				if clientErr == nil {
-					t.Error("client punch succeeded, want the failure its own agent reported")
-				}
-				if hostErr != nil {
-					t.Errorf("host punch = %v, want success", hostErr)
-				}
-				return
-			}
-
-			// With the swap in play the verdict is joint, so the two sides must agree.
+			// The verdict is joint, so the two sides must agree.
 			if (clientErr != nil) != (hostErr != nil) {
 				t.Errorf("sides disagree: client = %v, host = %v", clientErr, hostErr)
 			}
@@ -337,7 +320,7 @@ func TestPunchRetriesInLockstep(t *testing.T) {
 
 			// Every agent but the surviving one must be closed. That includes agents
 			// whose own Connect succeeded: keeping one would leak an ICE agent and, worse,
-			// tempt a caller into using a substrate the peer abandoned.
+			// tempt a caller into using a conn the peer abandoned.
 			assertSpentAgentsClosed(t, "client", clientAgents, clientErr == nil)
 			assertSpentAgentsClosed(t, "host", hostAgents, hostErr == nil)
 		})
@@ -346,7 +329,7 @@ func TestPunchRetriesInLockstep(t *testing.T) {
 
 // assertSpentAgentsClosed checks that every agent from a superseded attempt was released.
 // When the punch succeeded the final agent is the live one and must NOT be closed - it
-// owns the substrate every rung above is about to run on.
+// owns the conn the punched path is about to run on.
 func assertSpentAgentsClosed(t *testing.T, side string, agents []*fakePunchAgent, succeeded bool) {
 	t.Helper()
 	for i, agent := range agents {
@@ -354,7 +337,7 @@ func assertSpentAgentsClosed(t *testing.T, side string, agents []*fakePunchAgent
 		last := i == len(agents)-1
 		if last && succeeded {
 			if closed != 0 {
-				t.Errorf("%s agent %d closed %d times, want 0 - it owns the surviving substrate", side, i, closed)
+				t.Errorf("%s agent %d closed %d times, want 0 - it owns the surviving conn", side, i, closed)
 			}
 			continue
 		}
@@ -364,115 +347,67 @@ func assertSpentAgentsClosed(t *testing.T, side string, agents []*fakePunchAgent
 	}
 }
 
-// TestHelloResolvesTier pins the property the whole cascade rests on: both
-// sides see the same pair of Hellos and so reach the same tier with no extra round
-// trip. A disagreement here would strand one side waiting for a phase never sent.
-func TestHelloResolvesTier(t *testing.T) {
+// TestHelloResolvesPaths pins the property negotiation rests on: both sides see the same
+// pair of Hellos and so reach the same shared paths with no extra round trip, each learning
+// the other's QUIC fingerprint from it.
+func TestHelloResolvesPaths(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name       string
 		clientMode p2p.TunnelMode
 		hostMode   p2p.TunnelMode
-		want       carrier.ID
+		want       pathSet
 		wantErr    bool
 	}{
-		// The default on both sides. WireGuard winning here is what makes the tier
-		// default-preferred rather than opt-in.
-		{name: "auto both sides", clientMode: p2p.TunnelAuto, hostMode: p2p.TunnelAuto, want: carrier.WireGuard},
-		{name: "forced wireguard both sides", clientMode: p2p.TunnelWireGuard, hostMode: p2p.TunnelWireGuard, want: carrier.WireGuard},
-		{name: "host pinned to the floor", clientMode: p2p.TunnelAuto, hostMode: p2p.TunnelLibp2p, want: carrier.Libp2p},
-		{name: "client pinned to the floor", clientMode: p2p.TunnelLibp2p, hostMode: p2p.TunnelAuto, want: carrier.Libp2p},
-		// An upper-tier requirement is a policy, not just a preference: a peer that
-		// cannot provide it must fail negotiation before either side claims a floor.
-		{name: "incompatible forcing", clientMode: p2p.TunnelWireGuard, hostMode: p2p.TunnelLibp2p, wantErr: true},
+		{name: "auto both sides", clientMode: p2p.TunnelAuto, hostMode: p2p.TunnelAuto, want: punchPath | libp2pPath},
+		{name: "punch forced on one side", clientMode: p2p.TunnelPunch, hostMode: p2p.TunnelAuto, want: punchPath},
+		{name: "host pinned to the floor", clientMode: p2p.TunnelAuto, hostMode: p2p.TunnelLibp2p, want: libp2pPath},
+		{name: "client pinned to the floor", clientMode: p2p.TunnelLibp2p, hostMode: p2p.TunnelAuto, want: libp2pPath},
+		// A forced path is a policy, not just a preference: a peer that cannot provide it
+		// must fail negotiation before either side claims a path.
+		{name: "incompatible forcing", clientMode: p2p.TunnelPunch, hostMode: p2p.TunnelLibp2p, wantErr: true},
 	}
 
 	type outcome struct {
-		tier carrier.ID
-		peer Hello
-		err  error
+		peer   Hello
+		shared pathSet
+		err    error
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			clientConn, hostConn := connPair(t)
+			client := testNegotiator(t, Options{P2P: p2p.Config{TunnelMode: tt.clientMode}})
+			host := testNegotiator(t, Options{P2P: p2p.Config{TunnelMode: tt.hostMode}})
 
-			run := func(conn net.Conn, local Hello) <-chan outcome {
+			run := func(conn net.Conn, n negotiator) <-chan outcome {
 				out := make(chan outcome, 1)
 				go func() {
 					var o outcome
-					if o.err = swap(t.Context(), conn, local, &o.peer); o.err == nil {
-						var cascade []carrier.ID
-						cascade, o.err = RequiredCascade(local, o.peer)
-						if o.err == nil {
-							o.tier = cascade[0]
-						}
-					}
+					o.peer, o.shared, o.err = n.agree(t.Context(), conn)
 					out <- o
 				}()
 				return out
 			}
-
 			// Start both sides before awaiting either: neither completes until its
 			// counterpart has sent.
-			clientHello, hostHello := testHello(t, tt.clientMode), testHello(t, tt.hostMode)
-			clientOut := run(clientConn, clientHello)
-			hostOut := run(hostConn, hostHello)
-			client := <-clientOut
-			host := <-hostOut
+			clientOut, hostOut := run(clientConn, client), run(hostConn, host)
+			c, h := <-clientOut, <-hostOut
 
 			if tt.wantErr {
-				if client.err == nil || host.err == nil {
-					t.Fatalf("hello errors: client=%v host=%v, want both to fail", client.err, host.err)
+				if c.err == nil || h.err == nil {
+					t.Fatalf("agree errors: client=%v host=%v, want both to fail", c.err, h.err)
 				}
 				return
 			}
-			if client.err != nil || host.err != nil {
-				t.Fatalf("hello errors: client=%v host=%v", client.err, host.err)
+			if c.err != nil || h.err != nil {
+				t.Fatalf("agree errors: client=%v host=%v", c.err, h.err)
 			}
-			if client.tier != tt.want || host.tier != tt.want {
-				t.Fatalf("resolved tiers = client %q / host %q, want %q on both", client.tier, host.tier, tt.want)
+			if c.shared != tt.want || h.shared != tt.want {
+				t.Fatalf("shared paths = client %#02x / host %#02x, want %#02x on both", c.shared, h.shared, tt.want)
 			}
-			if !maps.EqualFunc(client.peer.Credentials, hostHello.Credentials, bytes.Equal) {
-				t.Errorf("client saw host credentials %x, want %x", client.peer.Credentials, hostHello.Credentials)
-			}
-			if !maps.EqualFunc(host.peer.Credentials, clientHello.Credentials, bytes.Equal) {
-				t.Errorf("host saw client credentials %x, want %x", host.peer.Credentials, clientHello.Credentials)
-			}
-		})
-	}
-}
-
-// TestSupportedTiers pins what each tunnel mode advertises. The expectations name
-// every tier this build implements, so registering a rung without deciding how the
-// modes should treat it fails here rather than shipping unadvertised.
-func TestSupportedTiers(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name string
-		mode p2p.TunnelMode
-		want []carrier.ID
-	}{
-		{name: "auto", mode: p2p.TunnelAuto, want: []carrier.ID{carrier.WireGuard, carrier.QUIC, carrier.Libp2p}},
-		// Forcing narrows the list to {forced tier, floor}. The floor stays present
-		// even so, which keeps tier selection a plain intersection with no special
-		// cases; forcing takes effect in how each side reacts to a tier that does not
-		// come up, not by making the intersection empty.
-		{name: "wireguard forced", mode: p2p.TunnelWireGuard, want: []carrier.ID{carrier.WireGuard, carrier.Libp2p}},
-		{name: "quic forced", mode: p2p.TunnelQUIC, want: []carrier.ID{carrier.QUIC, carrier.Libp2p}},
-		{name: "libp2p forced", mode: p2p.TunnelLibp2p, want: []carrier.ID{carrier.Libp2p}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			got := testEnv(t, Options{P2P: p2p.Config{TunnelMode: tt.mode}}).hello().SupportedTiers
-			if !slices.Equal(got, tt.want) {
-				t.Errorf("hello(%q).SupportedTiers = %v, want %v", tt.mode, got, tt.want)
-			}
-			// The floor must be last and present whatever the mode: a peer that
-			// supports nothing else still has to resolve to a working tunnel.
-			if got[len(got)-1] != carrier.Libp2p {
-				t.Errorf("hello(%q).SupportedTiers = %v, want the libp2p floor last", tt.mode, got)
+			if c.peer.Fingerprint != host.identity.Fingerprint || h.peer.Fingerprint != client.identity.Fingerprint {
+				t.Error("a side did not learn its peer's QUIC fingerprint from the Hello")
 			}
 		})
 	}

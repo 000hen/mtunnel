@@ -56,11 +56,11 @@ func TestParseTunnelMode(t *testing.T) {
 	}{
 		{name: "auto", value: "auto", want: TunnelAuto},
 		{name: "libp2p case insensitive", value: "LIBP2P", want: TunnelLibp2p},
-		{name: "wireguard", value: "wireguard", want: TunnelWireGuard},
-		{name: "wireguard case insensitive", value: "WireGuard", want: TunnelWireGuard},
-		{name: "quic", value: "quic", want: TunnelQUIC},
-		{name: "quic case insensitive", value: "QUIC", want: TunnelQUIC},
-		{name: "invalid", value: "carrier-pigeon", wantErr: true},
+		{name: "punch", value: "punch", want: TunnelPunch},
+		{name: "punch case insensitive", value: "Punch", want: TunnelPunch},
+		{name: "generation 3 wireguard is gone", value: "wireguard", wantErr: true},
+		{name: "generation 3 quic is gone", value: "quic", wantErr: true},
+		{name: "invalid", value: "pigeon", wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -224,10 +224,13 @@ func TestDecodeTokenRejectsUnreadableInput(t *testing.T) {
 
 const (
 	pinnedPeerID   = "12D3KooWGRUMDGgZgHqZzHqf4dcNBHKPHqXhz9YsHKGHwHhkYFHb"
-	pinnedTCPToken = "Mn8DAQEFVG9rZW4B/4AAAQMBB1ZlcnNpb24BBgABB05ldHdvcmsBDAABAklEAf+CAAAADv+BBgEBAklEAf+CAAAAMv+AAQIBA3RjcAEmACQIARIgYiRwK845Z6ZhQe/CT4vn9+pNNMi7NNjAp7d9slJaEkIA"
+	pinnedTCPToken = "Mn8DAQEFVG9rZW4B/4AAAQMBB1ZlcnNpb24BBgABB05ldHdvcmsBDAABAklEAf+CAAAADv+BBgEBAklEAf+CAAAAMv+AAQMBA3RjcAEmACQIARIgYiRwK845Z6ZhQe/CT4vn9+pNNMi7NNjAp7d9slJaEkIA"
+	pinnedUDPToken = "Mn8DAQEFVG9rZW4B/4AAAQMBB1ZlcnNpb24BBgABB05ldHdvcmsBDAABAklEAf+CAAAADv+BBgEBAklEAf+CAAAAMv+AAQMBA3VkcAEmACQIARIgYiRwK845Z6ZhQe/CT4vn9+pNNMi7NNjAp7d9slJaEkIA"
 	// generation2TCPToken is what a generation 2 build wrote for the same peer: version 1, with a WireGuard key.
 	generation2TCPToken = "R38DAQEFVG9rZW4B/4AAAQQBB1ZlcnNpb24BBgABB05ldHdvcmsBDAABAklEAf+CAAEPV2lyZUd1YXJkUHViS2V5Af+EAAAADv+BBgEBAklEAf+CAAAAGf+DAQEBCVszMl11aW50OAH/hAABBgFAAABU/4ABAQEDdGNwASYAJAgBEiBiJHArzjlnpmFB78JPi+f36k00yLs02MCnt32yUloSQgEgAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8A"
-	pinnedUDPToken      = "Mn8DAQEFVG9rZW4B/4AAAQMBB1ZlcnNpb24BBgABB05ldHdvcmsBDAABAklEAf+CAAAADv+BBgEBAklEAf+CAAAAMv+AAQIBA3VkcAEmACQIARIgYiRwK845Z6ZhQe/CT4vn9+pNNMi7NNjAp7d9slJaEkIA"
+	// generation3TCPToken and generation3UDPToken are what a generation 3 build wrote for the same peer: version 2.
+	generation3TCPToken = "Mn8DAQEFVG9rZW4B/4AAAQMBB1ZlcnNpb24BBgABB05ldHdvcmsBDAABAklEAf+CAAAADv+BBgEBAklEAf+CAAAAMv+AAQIBA3RjcAEmACQIARIgYiRwK845Z6ZhQe/CT4vn9+pNNMi7NNjAp7d9slJaEkIA"
+	generation3UDPToken = "Mn8DAQEFVG9rZW4B/4AAAQMBB1ZlcnNpb24BBgABB05ldHdvcmsBDAABAklEAf+CAAAADv+BBgEBAklEAf+CAAAAMv+AAQIBA3VkcAEmACQIARIgYiRwK845Z6ZhQe/CT4vn9+pNNMi7NNjAp7d9slJaEkIA"
 )
 
 // gob allocates wire type IDs process-wide on first use, so a token encoded after
@@ -249,18 +252,38 @@ var pinnedEncodings = func() map[endpoint.Network]string {
 	return out
 }()
 
-// TestDecodeTokenRejectsGeneration2Token: an operator holding a token from the previous
+// TestDecodeTokenRejectsEarlierGenerationTokens: an operator holding a token from an earlier
 // generation must be told which build made it, not sent to a protocol nobody serves.
-func TestDecodeTokenRejectsGeneration2Token(t *testing.T) {
+func TestDecodeTokenRejectsEarlierGenerationTokens(t *testing.T) {
 	t.Parallel()
 
-	decoded := decodeUnchecked(t, generation2TCPToken)
-	if decoded.Version != TokenVersionGeneration2 {
-		t.Errorf("Version = %d, want %d", decoded.Version, TokenVersionGeneration2)
+	id, err := peer.Decode(pinnedPeerID)
+	if err != nil {
+		t.Fatalf("peer.Decode: %v", err)
 	}
-	_, err := DecodeToken(generation2TCPToken)
-	if !errors.Is(err, ErrTokenVersionUnsupported) || !strings.Contains(err.Error(), "generation 2") {
-		t.Fatalf("DecodeToken error = %v, want an unsupported-version error naming generation 2", err)
+	tests := []struct {
+		name       string
+		token      string
+		version    TokenVersion
+		network    endpoint.Network
+		generation string
+	}{
+		{"generation 2 tcp", generation2TCPToken, TokenVersionGeneration2, endpoint.TCP, "generation 2"},
+		{"generation 3 tcp", generation3TCPToken, TokenVersionGeneration3, endpoint.TCP, "generation 3"},
+		{"generation 3 udp", generation3UDPToken, TokenVersionGeneration3, endpoint.UDP, "generation 3"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			decoded := decodeUnchecked(t, tt.token)
+			if decoded.Version != tt.version || decoded.Network != tt.network || decoded.ID != id {
+				t.Errorf("decoded = %+v, want version %d, network %q, peer %s", decoded, tt.version, tt.network, id)
+			}
+			_, err := DecodeToken(tt.token)
+			if !errors.Is(err, ErrTokenVersionUnsupported) || !strings.Contains(err.Error(), tt.generation) {
+				t.Fatalf("DecodeToken error = %v, want an unsupported-version error naming %s", err, tt.generation)
+			}
+		})
 	}
 }
 
@@ -310,6 +333,9 @@ var earlierProtocols = []protocol.ID{
 	"/mtunnel/2.0.0",
 	"/mtunnel/negotiate/2.0.0",
 	"/mtunnel/control/2.0.0",
+	"/mtunnel/data/3.0.0",
+	"/mtunnel/negotiate/3.0.0",
+	"/mtunnel/control/3.0.0",
 }
 
 // TestProtocolsDoNotCollideWithEarlierGenerations is the regression test for why each
@@ -354,6 +380,7 @@ func TestCheckVersion(t *testing.T) {
 		// /mtunnel/1.0.0 because this build cannot speak that generation, only name it.
 		{name: "legacy is unsupported", version: TokenVersionLegacy, wantErr: true},
 		{name: "generation 2 is unsupported", version: TokenVersionGeneration2, wantErr: true},
+		{name: "generation 3 is unsupported", version: TokenVersionGeneration3, wantErr: true},
 		{name: "future is unsupported", version: TokenVersionCurrent + 1, wantErr: true},
 	}
 	for _, tt := range tests {
@@ -377,18 +404,19 @@ func TestCheckVersion(t *testing.T) {
 func TestCheckVersionNamesBothSides(t *testing.T) {
 	t.Parallel()
 
-	for _, v := range []TokenVersion{TokenVersionLegacy, TokenVersionGeneration2} {
+	for _, v := range []TokenVersion{TokenVersionLegacy, TokenVersionGeneration2, TokenVersionGeneration3} {
 		err := checkVersion(v)
 		if err == nil || !strings.Contains(err.Error(), "upgrade the host") {
 			t.Errorf("version %d error = %v, want it to name the host as the side to upgrade", v, err)
 		}
 	}
-	err := checkVersion(TokenVersionGeneration2)
-	if err == nil || !strings.Contains(err.Error(), "generation 2") {
-		t.Errorf("generation 2 error = %v, want it to name the generation that produced the token", err)
+	for v, generation := range map[TokenVersion]string{TokenVersionGeneration2: "generation 2", TokenVersionGeneration3: "generation 3"} {
+		if err := checkVersion(v); err == nil || !strings.Contains(err.Error(), generation) {
+			t.Errorf("version %d error = %v, want it to name %s, the generation that produced the token", v, err, generation)
+		}
 	}
 
-	err = checkVersion(TokenVersionCurrent + 1)
+	err := checkVersion(TokenVersionCurrent + 1)
 	if err == nil || !strings.Contains(err.Error(), "upgrade the client") {
 		t.Errorf("future error = %v, want it to name the client as the side to upgrade", err)
 	}

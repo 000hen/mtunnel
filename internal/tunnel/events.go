@@ -7,8 +7,6 @@ import (
 	"log"
 	"sync"
 
-	"mtunnel-libp2p/internal/carrier"
-
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -29,14 +27,15 @@ type Input struct {
 }
 
 type Output struct {
-	Action    Action     `json:"action"`
-	SessionId peer.ID    `json:"session_id,omitempty"`
-	Sessions  []peer.ID  `json:"sessions,omitempty"`
-	Token     string     `json:"token,omitempty"`
-	Addr      string     `json:"addr,omitempty"`
-	Port      int        `json:"port,omitempty"`
-	Error     string     `json:"error,omitempty"`
-	Tier      carrier.ID `json:"tier,omitempty"`
+	Action    Action    `json:"action"`
+	SessionId peer.ID   `json:"session_id,omitempty"`
+	Sessions  []peer.ID `json:"sessions,omitempty"`
+	Token     string    `json:"token,omitempty"`
+	Addr      string    `json:"addr,omitempty"`
+	Port      int       `json:"port,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	// Tier is the session's data path.
+	Tier Path `json:"tier,omitempty"`
 }
 
 type Emitter struct {

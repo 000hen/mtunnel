@@ -5,8 +5,9 @@ import (
 	"encoding/hex"
 	"reflect"
 	"testing"
+	"time"
 
-	"mtunnel-libp2p/internal/carrier"
+	"mtunnel-libp2p/internal/p2p"
 )
 
 func pinnedBytes(start byte) (b [32]byte) {
@@ -17,12 +18,11 @@ func pinnedBytes(start byte) (b [32]byte) {
 }
 
 // TestFramesArePinned fixes every negotiate frame byte for byte, length prefix
-// included. Generation-3 builds in the field speak exactly these bytes, so a
+// included. Generation-4 builds in the field speak exactly these bytes, so a
 // difference here is a wire break, never a test to update.
 func TestFramesArePinned(t *testing.T) {
 	t.Parallel()
 
-	wgKey, fingerprint := pinnedBytes(0), pinnedBytes(0xa0)
 	tests := []struct {
 		name string
 		msg  message
@@ -30,27 +30,13 @@ func TestFramesArePinned(t *testing.T) {
 	}{
 		{
 			name: "hello auto",
-			msg: Hello{
-				SupportedTiers: []carrier.ID{carrier.WireGuard, carrier.QUIC, carrier.Libp2p},
-				Credentials:    map[carrier.ID][]byte{carrier.WireGuard: wgKey[:], carrier.QUIC: fingerprint[:]},
-				PunchAttempts:  2,
-			},
-			want: "00000064010300097769726567756172640020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0004717569630020a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf00066c69627032700000000002",
-		},
-		{
-			name: "hello forced quic",
-			msg: Hello{
-				SupportedTiers: []carrier.ID{carrier.QUIC, carrier.Libp2p},
-				Credentials:    map[carrier.ID][]byte{carrier.QUIC: fingerprint[:]},
-				RequiredTier:   carrier.QUIC,
-				PunchAttempts:  1,
-			},
-			want: "0000003b01020004717569630020a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf00066c6962703270000000047175696301",
+			msg:  Hello{Paths: punchPath | libp2pPath, Fingerprint: pinnedBytes(0xa0), PunchAttempts: 2, HandshakeTimeout: 6 * time.Second},
+			want: "000000270103a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf0200001770",
 		},
 		{
 			name: "hello floor only",
-			msg:  Hello{SupportedTiers: []carrier.ID{carrier.Libp2p}},
-			want: "0000000f010100066c69627032700000000000",
+			msg:  Hello{Paths: libp2pPath, Fingerprint: pinnedBytes(0), PunchAttempts: 1, HandshakeTimeout: 1500 * time.Millisecond},
+			want: "000000270102000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f01000005dc",
 		},
 		{
 			name: "punch info",
@@ -69,12 +55,9 @@ func TestFramesArePinned(t *testing.T) {
 			msg:  PunchInfo{ICEUfrag: "u", ICEPwd: "p", ICECandidates: []string{}},
 			want: "000000080100017500017000",
 		},
-		{name: "punch outcome ok", msg: PunchOutcome{OK: true}, want: "000000020101"},
-		{name: "punch outcome failed", msg: PunchOutcome{OK: false}, want: "000000020100"},
-		{name: "attempt wireguard", msg: Attempt{Tier: carrier.WireGuard}, want: "0000000d01000977697265677561726400"},
-		{name: "attempt commit quic", msg: Attempt{Tier: carrier.QUIC, Commit: true}, want: "000000080100047175696301"},
-		{name: "attempt libp2p", msg: Attempt{Tier: carrier.Libp2p}, want: "0000000a0100066c696270327000"},
-		{name: "bye", msg: control{kind: controlBye}, want: "000000020101"},
+		{name: "outcome ok", msg: Outcome{OK: true}, want: "000000020101"},
+		{name: "outcome failed", msg: Outcome{OK: false}, want: "000000020100"},
+		{name: "bye", msg: control{kind: controlBye}, want: "000000020102"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -103,6 +86,40 @@ func TestFramesArePinned(t *testing.T) {
 	}
 }
 
+// TestByeIsNotAnOutcome: a peer still negotiating must refuse a Bye rather than read a verdict.
+func TestByeIsNotAnOutcome(t *testing.T) {
+	t.Parallel()
+
+	var wire bytes.Buffer
+	if err := writeFrame(&wire, control{kind: controlBye}); err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if err := readFrame(&wire, &Outcome{}); err == nil {
+		t.Fatal("a Bye frame decoded as an Outcome")
+	}
+}
+
+// TestPathBitsArePinned fixes each path's Hello bit and what each tunnel mode offers.
+func TestPathBitsArePinned(t *testing.T) {
+	t.Parallel()
+
+	if punchPath != 0x01 || libp2pPath != 0x02 {
+		t.Fatalf("path bits = punch %#02x, libp2p %#02x, want 0x01 and 0x02", punchPath, libp2pPath)
+	}
+	for _, tt := range []struct {
+		mode p2p.TunnelMode
+		want pathSet
+	}{
+		{p2p.TunnelAuto, 0x03},
+		{p2p.TunnelPunch, 0x01},
+		{p2p.TunnelLibp2p, 0x02},
+	} {
+		if got := testHello(t, tt.mode).Paths; got != tt.want {
+			t.Errorf("hello(%q).Paths = %#02x, want %#02x", tt.mode, got, tt.want)
+		}
+	}
+}
+
 // TestFloorPacketIsPinned fixes the floor data stream's framing: a 2-byte big-endian
 // length, then the packet, written as one call.
 func TestFloorPacketIsPinned(t *testing.T) {
@@ -115,14 +132,5 @@ func TestFloorPacketIsPinned(t *testing.T) {
 	packet, err := readFloorPacket(bytes.NewReader(frame))
 	if err != nil || string(packet) != "hello" {
 		t.Fatalf("readFloorPacket = %q, %v", packet, err)
-	}
-}
-
-func TestCascadeOrderIsPinned(t *testing.T) {
-	t.Parallel()
-
-	want := []carrier.ID{carrier.WireGuard, carrier.QUIC, carrier.Libp2p}
-	if !reflect.DeepEqual(cascadeOrder, want) {
-		t.Fatalf("cascadeOrder = %v, want %v", cascadeOrder, want)
 	}
 }

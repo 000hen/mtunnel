@@ -20,7 +20,7 @@ import (
 
 const linkTestTimeout = 10 * time.Second
 
-const byeFrame = "000000020101"
+const byeFrame = "000000020102"
 
 // testStream is one end of a TCP pair standing in for a libp2p stream.
 type testStream struct{ net.Conn }
@@ -194,13 +194,14 @@ func TestControlLinkSurvivesConnectionMigration(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 4*linkTestTimeout)
 	defer cancel()
-	floorOnly := Options{P2P: p2p.Config{TunnelMode: p2p.TunnelLibp2p}}
+	cfg := p2p.Config{TunnelMode: p2p.TunnelLibp2p, ConnectionMode: p2p.ConnectionDirectFirst}
+	floorOnly := Options{P2P: cfg}
 	ep, err := endpoint.Parse("tcp")
 	if err != nil {
 		t.Fatalf("endpoint: %v", err)
 	}
 	sessions := NewSessionManager(hostH.Network(), NewEmitter(io.Discard))
-	setSessionHandlers(ctx, hostH, testEnv(t, floorOnly), sessions, ep, 0)
+	setSessionHandlers(ctx, hostH, testNegotiator(t, floorOnly), sessions, ep, 0)
 	t.Cleanup(sessions.Shutdown)
 
 	target := hostH.ID()
@@ -208,10 +209,13 @@ func TestControlLinkSurvivesConnectionMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open negotiate stream: %v", err)
 	}
-	p, err := testEnv(t, floorOnly).negotiateClient(ctx, s, target.String())
-	if err != nil || p.id != floor.id {
-		t.Fatalf("negotiate = %q, %v; want the floor", p.id, err)
+	path, plane, err := testNegotiator(t, floorOnly).negotiateClient(ctx, s, target.String(), func() *floorPipe {
+		return newClientFloor(ctx, clientH, target, cfg)
+	})
+	if err != nil || path != PathLibp2p {
+		t.Fatalf("negotiate = %q, %v; want the floor", path, err)
 	}
+	defer plane.Close()
 
 	l, done := clientLink(ctx, clientH, target, s)
 	defer l.close()
